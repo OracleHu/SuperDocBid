@@ -1,7 +1,7 @@
 // 启动入口：配置 → 数据目录 → SuperDoc/RunRegistry → Mastra → Express。
 import { mkdir } from 'node:fs/promises';
 import type { Server } from 'node:http';
-import { createApp } from './app';
+import { createApp } from './http';
 import { getConfig } from './config';
 import { createBidRuntime, createWorkflowStarter } from './mastra';
 import { DocumentRegistry, RunRegistry } from './state';
