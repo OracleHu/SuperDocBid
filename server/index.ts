@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { createApp } from './http';
 import { getConfig } from './config';
-import { createBidRuntime, createWorkflowStarter } from './mastra';
+import { createBidRuntime, createWorkflowStarter } from './analysis';
 import { DocumentRegistry, RunRegistry } from './state';
 import { createSuperdocApi } from './superdoc';
 

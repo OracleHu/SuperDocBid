@@ -7,7 +7,7 @@ import type {
 } from '../../../shared/contracts';
 import type { RunEvent, RunRegistry } from '../../state';
 import type { SuperdocApi, SuperdocBlock } from '../../superdoc';
-import { createBidWorkflow } from '../../workflow/bidWorkflow';
+import { createBidWorkflow } from '../../analysis';
 import type { JudgeInput, ParseOutput, WorkflowInput } from '../../workflow/schemas';
 import {
   createFinalizeStep,

@@ -6,7 +6,7 @@ import {
   createWorkflowStarter,
   modelForStage,
   type BidAnalysisWorkflow,
-} from '../mastra';
+} from '../analysis';
 
 const deepseekConfig = loadConfig({
   DEEPSEEK_API_KEY: 'sk-test-key',
