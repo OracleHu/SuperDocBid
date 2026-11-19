@@ -1,0 +1,44 @@
+{
+  "name": "superdoc-vue3-copilotkit",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:server": "tsx watch --env-file=.env server/index.ts",
+    "test": "tsx --test server/**/*.test.ts",
+    "typecheck": "vue-tsc --noEmit && tsc -p tsconfig.node.json",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "spike:superdoc": "tsx scripts/spike-superdoc.ts",
+    "spike:mastra": "tsx --env-file=.env scripts/spike-mastra.ts",
+    "spike:agui": "tsx scripts/spike-agui.ts",
+    "parse:blocks": "tsx scripts/parse-blocks.ts"
+  },
+  "dependencies": {
+    "@ag-ui/client": "^1.0.2",
+    "@ag-ui/core": "^1.0.2",
+    "@ai-sdk/openai-compatible": "^3.0.93",
+    "@copilotkit/runtime": "^1.88.0",
+    "@copilotkit/vue": "^1.88.0",
+    "@mastra/core": "^1.84.0",
+    "@superdoc/sdk": "2.28.0",
+    "@superdoc/vue": "^2.4.1",
+    "express": "^5.3.0",
+    "multer": "^2.5.0",
+    "rxjs": "^7.8.1",
+    "superdoc": "^2.32.0",
+    "vue": "^3.5.45",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^6.0.11",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.8",
+    "vue-tsc": "^3.3.14"
+  }
+}
