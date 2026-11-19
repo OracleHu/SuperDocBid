@@ -24,6 +24,7 @@ import {
   type WorkflowInput,
 } from './workflow/schemas';
 
+/** 两个 LLM 阶段：分组与逐组判断。 */
 export type AgentStage = 'group' | 'judge';
 
 /** provider 配置 → AI SDK 模型；阶段路由决定使用 DeepSeek 还是 vLLM。 */
@@ -72,6 +73,7 @@ export function createMastraAgents(config: AppConfig): MastraWorkflowAgents {
   };
 }
 
+/** 组装一次标书分析运行所需的依赖。 */
 export interface CreateBidRuntimeOptions {
   config: AppConfig;
   runs: RunRegistry;
@@ -131,6 +133,7 @@ export function createWorkflowStarter(workflow: BidAnalysisWorkflow) {
   };
 }
 
+/** workflow 编排的依赖。 */
 export interface BidWorkflowDeps {
   config: AppConfig;
   runs: RunRegistry;

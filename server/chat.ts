@@ -21,6 +21,7 @@ import type {
 import type { DocumentRegistry, RunRegistry } from './state';
 import type { WorkflowInput } from './workflow/schemas';
 
+/** CopilotKit runtime 需要的依赖。 */
 export interface CopilotDeps {
   documents: DocumentRegistry;
   runs: RunRegistry;

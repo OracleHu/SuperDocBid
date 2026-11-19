@@ -123,6 +123,7 @@ export interface CreateSuperdocApiOptions {
   createClient?: SuperdocClientFactory;
 }
 
+/** 创建一个串行执行 SuperDoc RPC 的 API 实例。 */
 export function createSuperdocApi(
   options: CreateSuperdocApiOptions = {},
 ): SuperdocApi {

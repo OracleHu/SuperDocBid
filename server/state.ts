@@ -33,6 +33,7 @@ export class DocumentRegistry {
   private readonly byId = new Map<string, StoredDocument>();
   private readonly byThread = new Map<string, string>();
 
+  /** 绑定一个新上传文档，并覆盖该 thread 的旧绑定。 */
   bind(input: BindDocumentInput): StoredDocument {
     const stored: StoredDocument = {
       documentId: randomUUID(),
@@ -44,10 +45,12 @@ export class DocumentRegistry {
     return stored;
   }
 
+  /** 按 documentId 查询文档。 */
   get(documentId: string): StoredDocument | undefined {
     return this.byId.get(documentId);
   }
 
+  /** 按 threadId 查询当前绑定的文档。 */
   getForThread(threadId: string): StoredDocument | undefined {
     const documentId = this.byThread.get(threadId);
     return documentId ? this.byId.get(documentId) : undefined;
@@ -113,6 +116,7 @@ export class RunRegistry {
     this.now = options.now ?? (() => new Date());
   }
 
+  /** 创建一个 running 状态的运行记录。 */
   create(input: CreateRunInput): RunRecord {
     const record: RunRecord = {
       runId: randomUUID(),
@@ -128,10 +132,12 @@ export class RunRegistry {
     return record;
   }
 
+  /** 读取内存中的运行记录。 */
   get(runId: string): RunRecord | undefined {
     return this.runs.get(runId);
   }
 
+  /** 写入一条运行事件并通知订阅者。 */
   emit(runId: string, event: Omit<RunEvent, 'at'>): void {
     const record = this.requireRun(runId);
     if (record.status !== 'running') {
@@ -153,6 +159,7 @@ export class RunRegistry {
     }
   }
 
+  /** 订阅运行事件，返回取消订阅函数。 */
   subscribe(runId: string, listener: RunListener): () => void {
     this.requireRun(runId);
     let listeners = this.listeners.get(runId);
@@ -170,6 +177,7 @@ export class RunRegistry {
     };
   }
 
+  /** 标记运行完成并原子落盘。 */
   async finish(runId: string, result: BidAnalysisResult): Promise<void> {
     const record = this.requireRun(runId);
     if (record.status !== 'running') {
@@ -188,6 +196,7 @@ export class RunRegistry {
     this.runs.set(runId, finished);
   }
 
+  /** 标记运行失败并原子落盘。 */
   async fail(runId: string, error: Error): Promise<void> {
     const record = this.requireRun(runId);
     if (record.status !== 'running') {
@@ -205,6 +214,7 @@ export class RunRegistry {
     this.runs.set(runId, failed);
   }
 
+  /** 从 data/runs/{id}.json 读取已完成结果。 */
   async readPersisted(runId: string): Promise<RunRecord | undefined> {
     if (!SAFE_RUN_ID.test(runId)) {
       return undefined;

@@ -1,4 +1,8 @@
-// workflow 的四个步骤：解析 → 分组 → 逐组判断 → 统计落盘。
+/**
+ * 文件：steps.ts
+ * 职责：标书分析的四个 workflow 步骤，以及分组/判断提示词。
+ * 数据流：DOCX → 块 → 分组 → 逐组判断 → 统计/落盘。
+ */
 import type { Agent } from '@mastra/core/agent';
 import { createStep } from '@mastra/core/workflows';
 import { z } from 'zod';
@@ -26,6 +30,7 @@ import {
   type WorkflowInput,
 } from './schemas';
 
+/** 分组阶段的系统提示词。 */
 export const GROUPING_SYSTEM_PROMPT = `你是投标文件结构分析助手。你会收到从 DOCX 提取的顶层块 JSON 列表。
 
 任务：按照文档原始顺序，把块分组成语义章节。
@@ -38,6 +43,7 @@ export const GROUPING_SYSTEM_PROMPT = `你是投标文件结构分析助手。�
 5. 每组标题简洁（不超过 30 个汉字），能概括该组内容。
 6. 不要输出解释性文字，只输出符合 schema 的 JSON。`;
 
+/** 判断阶段的系统提示词。 */
 export const JUDGE_SYSTEM_PROMPT = `你是投标文件评审专家。你会收到招标要求和投标文件中的一个分组内容。
 
 任务：判断该分组需要哪一种操作：
@@ -93,6 +99,7 @@ export function buildJudgePrompt(input: {
 /* parse-document                                                      */
 /* ------------------------------------------------------------------ */
 
+/** parse-document 步骤的依赖。 */
 export interface ParseDocumentDeps {
   runs: RunRegistry;
   superdocApi: SuperdocApi;
@@ -144,6 +151,7 @@ export function createParseDocumentStep(deps: ParseDocumentDeps) {
 /* group-blocks                                                        */
 /* ------------------------------------------------------------------ */
 
+/** group-blocks 步骤的依赖。 */
 export interface GroupBlocksDeps {
   runs: RunRegistry;
   groupingAgent: Agent;
@@ -221,6 +229,7 @@ export function createGroupBlocksStep(deps: GroupBlocksDeps) {
 /* judge-group                                                         */
 /* ------------------------------------------------------------------ */
 
+/** judge-group 步骤的依赖。 */
 export interface JudgeGroupDeps {
   runs: RunRegistry;
   judgeAgent: Agent;
@@ -318,6 +327,7 @@ export function createJudgeGroupStep(deps: JudgeGroupDeps) {
 /* finalize                                                            */
 /* ------------------------------------------------------------------ */
 
+/** finalize 步骤的依赖。 */
 export interface FinalizeDeps {
   runs: RunRegistry;
 }

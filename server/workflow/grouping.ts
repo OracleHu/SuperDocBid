@@ -1,6 +1,12 @@
+/**
+ * 文件：grouping.ts
+ * 职责：校验 LLM 分组结果，并把分组转换成逐组判断所需的输入。
+ * 数据流：RawGroup[] + SuperdocBlock[] → GroupPlan[] → JudgeInput[]。
+ */
 import type { SuperdocBlock } from '../superdoc';
 import type { JudgeInput, RawGroup } from './schemas';
 
+/** 校验并排序后的一个分组。 */
 export interface GroupPlan {
   title: string;
   blocks: SuperdocBlock[];

@@ -1,4 +1,7 @@
-// 启动入口：配置 → 数据目录 → SuperDoc/RunRegistry → Mastra → Express。
+/**
+ * 文件：index.ts
+ * 职责：服务启动入口——读取配置、准备目录、组装依赖、启动 HTTP 服务并处理关闭信号。
+ */
 import { mkdir } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { createApp } from './http';
