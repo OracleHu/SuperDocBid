@@ -19,7 +19,7 @@ import type {
   BidAnalysisResult,
   UploadedDocumentInfo,
 } from '../shared/contracts';
-import { createCopilotRouter } from './copilot';
+import { createCopilotRouter } from './chat';
 import { modelNameFor, type AppConfig } from './config';
 import type { DocumentRegistry, RunRegistry } from './state';
 import type { WorkflowInput } from './workflow/schemas';
