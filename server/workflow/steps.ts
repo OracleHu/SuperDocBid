@@ -10,11 +10,7 @@ import {
 import type { AppConfig } from '../config';
 import type { RunRegistry } from '../state';
 import type { SuperdocApi, SuperdocBlock } from '../superdoc';
-import {
-  buildJudgeInputs,
-  normalizeGroups,
-  type RawGroup,
-} from './grouping';
+import { buildJudgeInputs, normalizeGroups } from './grouping';
 import {
   GroupDecisionListSchema,
   GroupingOutputSchema,
@@ -26,6 +22,7 @@ import {
   type JudgeInput,
   type JudgeOutput,
   type ParseOutput,
+  type RawGroup,
   type WorkflowInput,
 } from './schemas';
 

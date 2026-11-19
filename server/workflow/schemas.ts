@@ -35,6 +35,9 @@ export const GroupingOutputSchema = z.object({
 });
 export type GroupingOutput = z.infer<typeof GroupingOutputSchema>;
 
+/** 分组 LLM 的单个原始分组，类型由 GroupingOutputSchema 派生。 */
+export type RawGroup = GroupingOutput['groups'][number];
+
 /** foreach 的单项输入：一个分组 + 招标要求。 */
 export const JudgeInputSchema = z.object({
   runId: z.string().min(1),

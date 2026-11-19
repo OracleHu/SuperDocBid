@@ -1,22 +1,9 @@
 import type { SuperdocBlock } from '../superdoc';
-
-export interface RawGroup {
-  title: string;
-  blockIds: string[];
-}
+import type { JudgeInput, RawGroup } from './schemas';
 
 export interface GroupPlan {
   title: string;
   blocks: SuperdocBlock[];
-}
-
-export interface JudgeInput {
-  runId: string;
-  requirements: string;
-  groupId: string;
-  title: string;
-  blockIds: string[];
-  text: string;
 }
 
 /** 读取 block 的展示文本；不修改原始对象。 */
