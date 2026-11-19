@@ -12,7 +12,7 @@ import {
   createDocumentsRouter,
   createHealthRouter,
   createRunsRouter,
-} from '../routes';
+} from '../http';
 import { DocumentRegistry, RunRegistry } from '../state';
 
 /* ------------------------------------------------------------------ */

@@ -1,13 +1,28 @@
-// HTTP 路由：health、DOCX 上传、run 查询。
+/**
+ * 文件：http.ts
+ * 职责：Express 应用装配与 HTTP 路由（health、DOCX 上传、run 查询）。
+ * 数据流：浏览器请求 → CopilotKit/上传/查询路由 → workflow 与 RunRegistry。
+ */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import path from 'node:path';
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import express, {
+  Router,
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
 import multer from 'multer';
-import type { UploadedDocumentInfo } from '../shared/contracts';
+import type {
+  BidAnalysisResult,
+  UploadedDocumentInfo,
+} from '../shared/contracts';
+import { createCopilotRouter } from './copilot';
 import { modelNameFor, type AppConfig } from './config';
 import type { DocumentRegistry, RunRegistry } from './state';
+import type { WorkflowInput } from './workflow/schemas';
 
 export interface HealthRouterOptions {
   config: AppConfig;
@@ -203,4 +218,64 @@ export function createRunsRouter(options: RunsRouterOptions): Router {
   });
 
   return router;
+}
+
+export interface AppDependencies {
+  config: AppConfig;
+  documents: DocumentRegistry;
+  runs: RunRegistry;
+  startWorkflow: (input: WorkflowInput) => Promise<BidAnalysisResult>;
+}
+
+/**
+ * 数据流：浏览器请求 → CopilotKit/上传/查询路由 → workflow/RunRegistry。
+ */
+export function createApp(deps: AppDependencies): Express {
+  const app = express();
+
+  // CopilotKit 必须先于 express.json 挂载，避免提前消费 AG-UI 请求体。
+  app.use(
+    createCopilotRouter({
+      documents: deps.documents,
+      runs: deps.runs,
+      startWorkflow: deps.startWorkflow,
+    }),
+  );
+
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use(
+    '/api/health',
+    createHealthRouter({ config: deps.config, superdoc: 'ready' }),
+  );
+
+  app.use(
+    '/api/documents',
+    createDocumentsRouter({
+      uploadsDir: deps.config.uploadsDir,
+      uploadMaxMb: deps.config.uploadMaxMb,
+      registry: deps.documents,
+    }),
+  );
+
+  app.use('/api/runs', createRunsRouter({ runs: deps.runs }));
+
+  app.use((_request: Request, response: Response) => {
+    response.status(404).json({ code: 'NOT_FOUND', message: '接口不存在。' });
+  });
+
+  app.use(
+    (
+      error: unknown,
+      _request: Request,
+      response: Response,
+      _next: NextFunction,
+    ) => {
+      const message =
+        error instanceof Error ? error.message : '服务器内部错误。';
+      response.status(500).json({ code: 'INTERNAL_ERROR', message });
+    },
+  );
+
+  return app;
 }
