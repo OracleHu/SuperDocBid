@@ -9,10 +9,9 @@ export type LlmProvider = 'deepseek' | 'vllm';
 export interface AppConfig {
   port: number;
   dataDir: string;
-  uploadsDir: string;
+  documentsDir: string;
   runsDir: string;
   groupProvider: LlmProvider;
-  judgeProvider: LlmProvider;
   deepseek: {
     apiKey: string;
     baseURL: string;
@@ -24,8 +23,6 @@ export interface AppConfig {
     apiKey: string;
     model: string;
   };
-  maxGroupChars: number;
-  judgeConcurrency: number;
   uploadMaxMb: number;
   warnings: string[];
 }
@@ -98,7 +95,6 @@ export function loadConfig(
 ): AppConfig {
   const port = parseInteger(env, 'PORT', 8200, { min: 1, max: 65_535 });
   const groupProvider = parseProvider(env, 'GROUP_PROVIDER', 'deepseek');
-  const judgeProvider = parseProvider(env, 'JUDGE_PROVIDER', 'deepseek');
 
   const deepseekApiKey = readString(env, 'DEEPSEEK_API_KEY');
   const deepseekBaseURL = readString(
@@ -112,8 +108,8 @@ export function loadConfig(
   const vllmApiKey = readString(env, 'VLLM_API_KEY', 'EMPTY') || 'EMPTY';
   const vllmModel = readString(env, 'VLLM_MODEL');
 
-  const usesDeepSeek = groupProvider === 'deepseek' || judgeProvider === 'deepseek';
-  const usesVllm = groupProvider === 'vllm' || judgeProvider === 'vllm';
+  const usesDeepSeek = groupProvider === 'deepseek';
+  const usesVllm = groupProvider === 'vllm';
 
   if (usesDeepSeek && deepseekApiKey === '') {
     throw new Error('使用 DeepSeek 时必须设置 DEEPSEEK_API_KEY。');
@@ -136,10 +132,9 @@ export function loadConfig(
   return {
     port,
     dataDir,
-    uploadsDir: path.join(dataDir, 'uploads'),
+    documentsDir: path.join(dataDir, 'documents'),
     runsDir: path.join(dataDir, 'runs'),
     groupProvider,
-    judgeProvider,
     deepseek: {
       apiKey: deepseekApiKey,
       baseURL: deepseekBaseURL,
@@ -151,14 +146,6 @@ export function loadConfig(
       apiKey: vllmApiKey,
       model: vllmModel,
     },
-    maxGroupChars: parseInteger(env, 'MAX_GROUP_CHARS', 8_000, {
-      min: 500,
-      max: 200_000,
-    }),
-    judgeConcurrency: parseInteger(env, 'JUDGE_CONCURRENCY', 2, {
-      min: 1,
-      max: 8,
-    }),
     uploadMaxMb: parseInteger(env, 'UPLOAD_MAX_MB', 25, { min: 1, max: 200 }),
     warnings,
   };

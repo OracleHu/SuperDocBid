@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import express, {
   Router,
@@ -16,7 +16,7 @@ import express, {
 } from 'express';
 import multer from 'multer';
 import type {
-  BidAnalysisResult,
+  GroupingResult,
   UploadedDocumentInfo,
 } from '../shared/contracts';
 import { createCopilotRouter } from './chat';
@@ -38,11 +38,7 @@ export function createHealthRouter(options: HealthRouterOptions): Router {
     response.json({
       ok: true,
       groupProvider: config.groupProvider,
-      judgeProvider: config.judgeProvider,
-      models: {
-        group: modelNameFor(config, config.groupProvider),
-        judge: modelNameFor(config, config.judgeProvider),
-      },
+      models: { group: modelNameFor(config, config.groupProvider) },
       deepseekKeyLooksPlaceholder: config.deepseek.keyLooksPlaceholder,
       superdoc,
       warnings: config.warnings,
@@ -57,10 +53,12 @@ const DOCX_MIME =
 const ACCEPTED_MIMES = new Set([DOCX_MIME, 'application/octet-stream']);
 
 export interface DocumentsRouterOptions {
-  uploadsDir: string;
+  documentsDir: string;
   uploadMaxMb: number;
   registry: DocumentRegistry;
 }
+
+type UploadRequest = Request & { documentId?: string };
 
 function uploadError(code: string, message: string): Error {
   const error = new Error(message) as Error & { code?: string };
@@ -68,20 +66,41 @@ function uploadError(code: string, message: string): Error {
   return error;
 }
 
+/** 保留原始文件名，但去掉路径与 Windows 非法字符。 */
+function safeDocxName(originalName: string): string {
+  const base = path
+    .basename(originalName)
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  const withoutExt = base.toLowerCase().endsWith('.docx')
+    ? base.slice(0, -5)
+    : base;
+  const name = withoutExt.slice(0, 120) || 'document';
+  return `${name}.docx`;
+}
+
 /** 上传路由：接收 multipart DOCX 并绑定到 threadId。 */
 export function createDocumentsRouter(
   options: DocumentsRouterOptions,
 ): Router {
-  const { uploadsDir, uploadMaxMb, registry } = options;
-  mkdirSync(uploadsDir, { recursive: true });
+  const { documentsDir, uploadMaxMb, registry } = options;
+  mkdirSync(documentsDir, { recursive: true });
 
-  // 数据流：multipart 文件 → data/uploads/{uuid}.docx → registry → 201。
+  // 数据流：multipart 文件 → data/documents/{documentId}/{原文件名} → registry → 201。
   const storage = multer.diskStorage({
-    destination: (_request, _file, callback) => {
-      callback(null, uploadsDir);
+    destination: (request, _file, callback) => {
+      const documentId = (request as UploadRequest).documentId;
+      if (!documentId) {
+        callback(new Error('缺少 documentId。'), '');
+        return;
+      }
+      const directory = path.join(documentsDir, documentId);
+      mkdirSync(directory, { recursive: true });
+      callback(null, directory);
     },
-    filename: (_request, _file, callback) => {
-      callback(null, `${randomUUID()}.docx`);
+    filename: (_request, file, callback) => {
+      callback(null, safeDocxName(file.originalname));
     },
   });
 
@@ -104,6 +123,10 @@ export function createDocumentsRouter(
 
   router.post(
     '/',
+    (request: Request, _response: Response, next: NextFunction) => {
+      (request as UploadRequest).documentId = randomUUID();
+      next();
+    },
     (request: Request, response: Response, next: NextFunction) => {
       upload.single('file')(request, response, (error: unknown) => {
         if (error) {
@@ -115,6 +138,7 @@ export function createDocumentsRouter(
     },
     async (request: Request, response: Response) => {
       const file = request.file;
+      const documentId = (request as UploadRequest).documentId;
       const threadId =
         typeof request.body?.threadId === 'string'
           ? request.body.threadId.trim()
@@ -129,6 +153,9 @@ export function createDocumentsRouter(
 
       if (threadId === '') {
         await unlink(file.path).catch(() => undefined);
+        await rm(path.dirname(file.path), { recursive: true, force: true }).catch(
+          () => undefined,
+        );
         response
           .status(400)
           .json({ code: 'MISSING_THREAD_ID', message: '缺少 threadId。' });
@@ -137,6 +164,7 @@ export function createDocumentsRouter(
 
       // 同一 thread 后上传的文件会覆盖旧绑定。
       const stored = registry.bind({
+        documentId: documentId ?? randomUUID(),
         threadId,
         path: file.path,
         originalName: file.originalname,
@@ -156,12 +184,21 @@ export function createDocumentsRouter(
   );
 
   router.use(
-    (
+    async (
       error: unknown,
-      _request: Request,
+      request: Request,
       response: Response,
       _next: NextFunction,
     ) => {
+      // 上传失败时清理本次请求创建的文档目录。
+      const documentId = (request as UploadRequest).documentId;
+      if (documentId) {
+        await rm(path.join(documentsDir, documentId), {
+          recursive: true,
+          force: true,
+        }).catch(() => undefined);
+      }
+
       if (error instanceof multer.MulterError) {
         if (error.code === 'LIMIT_FILE_SIZE') {
           response.status(413).json({
@@ -227,7 +264,7 @@ export interface AppDependencies {
   config: AppConfig;
   documents: DocumentRegistry;
   runs: RunRegistry;
-  startWorkflow: (input: WorkflowInput) => Promise<BidAnalysisResult>;
+  startWorkflow: (input: WorkflowInput) => Promise<GroupingResult>;
 }
 
 /**
@@ -255,7 +292,7 @@ export function createApp(deps: AppDependencies): Express {
   app.use(
     '/api/documents',
     createDocumentsRouter({
-      uploadsDir: deps.config.uploadsDir,
+      documentsDir: deps.config.documentsDir,
       uploadMaxMb: deps.config.uploadMaxMb,
       registry: deps.documents,
     }),

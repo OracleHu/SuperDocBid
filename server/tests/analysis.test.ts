@@ -5,7 +5,7 @@ import { loadConfig } from '../config';
 import {
   createMastraAgents,
   createWorkflowStarter,
-  modelForStage,
+  modelForProvider,
   type BidAnalysisWorkflow,
 } from '../analysis';
 
@@ -16,35 +16,29 @@ const deepseekConfig = loadConfig({
 
 const vllmConfig = loadConfig({
   GROUP_PROVIDER: 'vllm',
-  JUDGE_PROVIDER: 'vllm',
   VLLM_MODEL: 'Qwen/Qwen3-32B',
   DEEPSEEK_API_KEY: '',
   DATA_DIR: './data',
 });
 
-test('modelForStage selects the DeepSeek model', () => {
-  const groupModel = modelForStage(deepseekConfig, 'group') as {
-    modelId: string;
-  };
-  const judgeModel = modelForStage(deepseekConfig, 'judge') as {
+test('modelForProvider selects the DeepSeek model', () => {
+  const model = modelForProvider(deepseekConfig, 'deepseek') as {
     modelId: string;
   };
 
-  assert.equal(groupModel.modelId, 'deepseek-flash');
-  assert.equal(judgeModel.modelId, 'deepseek-flash');
+  assert.equal(model.modelId, 'deepseek-flash');
 });
 
-test('modelForStage selects the vLLM model', () => {
-  const model = modelForStage(vllmConfig, 'judge') as { modelId: string };
+test('modelForProvider selects the vLLM model', () => {
+  const model = modelForProvider(vllmConfig, 'vllm') as { modelId: string };
 
   assert.equal(model.modelId, 'Qwen/Qwen3-32B');
 });
 
-test('createMastraAgents builds both workflow agents', async () => {
+test('createMastraAgents builds the grouping agent', async () => {
   const agents = createMastraAgents(deepseekConfig);
 
   assert.equal(agents.groupingAgent.id, 'grouping-agent');
-  assert.equal(agents.judgeAgent.id, 'judge-agent');
   assert.match(String(await agents.groupingAgent.getInstructions()), /分组/);
 });
 
@@ -65,7 +59,7 @@ test('createWorkflowStarter turns a failed result object into an Error', async (
         runId: 'run-1',
         documentId: 'doc-1',
         documentPath: 'C:/tmp/sample.docx',
-        requirements: '要求',
+        originalName: 'sample.docx',
       }),
     /LLM 分组未覆盖全部块/,
   );

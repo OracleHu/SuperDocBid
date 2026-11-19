@@ -28,7 +28,7 @@ async function main(): Promise<void> {
     console.warn(`[config] ${warning}`);
   }
 
-  await mkdir(config.uploadsDir, { recursive: true });
+  await mkdir(config.documentsDir, { recursive: true });
   await mkdir(config.runsDir, { recursive: true });
 
   const documents = new DocumentRegistry();
@@ -49,7 +49,7 @@ async function main(): Promise<void> {
 
   const server = app.listen(config.port, () => {
     console.log(
-      `[server] 已启动：http://localhost:${config.port}（分组 ${config.groupProvider} / 判断 ${config.judgeProvider}）`,
+      `[server] 已启动：http://localhost:${config.port}（分组 ${config.groupProvider}）`,
     );
   });
 

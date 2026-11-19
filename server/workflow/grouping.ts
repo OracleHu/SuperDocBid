@@ -1,10 +1,10 @@
 /**
  * 文件：grouping.ts
- * 职责：校验 LLM 分组结果，并把分组转换成逐组判断所需的输入。
- * 数据流：RawGroup[] + SuperdocBlock[] → GroupPlan[] → JudgeInput[]。
+ * 职责：校验 LLM 分组结果，输出按文档顺序排列的章节分组。
+ * 数据流：RawGroup[] + SuperdocBlock[] → GroupPlan[]。
  */
 import type { SuperdocBlock } from '../superdoc';
-import type { JudgeInput, RawGroup } from './schemas';
+import type { RawGroup } from './schemas';
 
 /** 校验并排序后的一个分组。 */
 export interface GroupPlan {
@@ -107,36 +107,4 @@ export function normalizeGroups(
     title: group.title,
     blocks: group.blocks,
   }));
-}
-
-/**
- * 数据流：GroupPlan[] → 每个分组的 JudgeInput。
- *
- * 组内文本按文档顺序拼接；超长时截断并在文本中标注，控制上下文预算。
- */
-export function buildJudgeInputs(
-  groups: GroupPlan[],
-  options: { runId: string; requirements: string; maxChars: number },
-): JudgeInput[] {
-  return groups.map((group, index) => {
-    const fullText = group.blocks
-      .map((block) => blockText(block))
-      .filter((text) => text.trim() !== '')
-      .join('\n')
-      .trim();
-
-    const text =
-      fullText.length > options.maxChars
-        ? `${fullText.slice(0, options.maxChars)}\n\n[…内容已截断，原文共 ${fullText.length} 字符]`
-        : fullText;
-
-    return {
-      runId: options.runId,
-      requirements: options.requirements,
-      groupId: `g${index + 1}`,
-      title: group.title,
-      blockIds: group.blocks.map((block) => block.nodeId),
-      text,
-    };
-  });
 }

@@ -1,5 +1,5 @@
 import type {
-  BidAnalysisResult,
+  GroupingResult,
   UploadedDocumentInfo,
 } from '../../shared/contracts';
 import { toErrorMessage } from '../lib/errors';
@@ -7,7 +7,7 @@ import { toErrorMessage } from '../lib/errors';
 export interface RunRecordResponse {
   runId: string;
   status: 'running' | 'completed' | 'failed';
-  result?: BidAnalysisResult;
+  result?: GroupingResult;
   error?: { message: string };
 }
 

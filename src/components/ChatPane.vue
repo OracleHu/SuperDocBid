@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import { CopilotChat } from '@copilotkit/vue/v2';
+import { CopilotChat, useAgent } from '@copilotkit/vue/v2';
 import type { CopilotChatLabels } from '@copilotkit/vue/v2';
 import type { UploadedDocumentInfo } from '../../shared/contracts';
 import { uploadDocument } from '../api/client';
@@ -12,12 +12,13 @@ const props = defineProps<{
 
 // CopilotKit 的 labels 类型基于英文默认值字面量，中文配置需要这个结构性 cast。
 const labels = {
-  chatInputPlaceholder: '例如：对照招标要求，补全技术方案并检查缺失章节',
-  welcomeMessageText:
-    '先上传 DOCX，再输入招标要求；我会实时汇报解析、分组和逐组判断结果。',
+  chatInputPlaceholder: '可选：输入备注后发送，可重新触发分组',
+  welcomeMessageText: '上传 DOCX 后我会自动解析并分组，并实时汇报进度。',
   chatDisclaimerText: 'AI 可能会出错，请核对重要信息。',
   modalHeaderTitle: '标书分析助手',
 } as unknown as Partial<CopilotChatLabels>;
+
+const { agent } = useAgent({ agentId: 'default' });
 
 const fileInput = ref<HTMLInputElement | null>(null);
 const uploaded = ref<UploadedDocumentInfo | null>(null);
@@ -26,6 +27,22 @@ const uploadError = ref<string | null>(null);
 
 function openFilePicker(): void {
   fileInput.value?.click();
+}
+
+/** 上传成功后自动触发一次聊天 run；进度由后端通过 AG-UI 推送到聊天区。 */
+async function triggerGrouping(): Promise<void> {
+  const current = agent.value;
+  if (!current) {
+    throw new Error('聊天运行时尚未就绪，请重试。');
+  }
+
+  current.threadId = props.threadId;
+  current.addMessage({
+    id: crypto.randomUUID(),
+    role: 'user',
+    content: '开始分析',
+  });
+  await current.runAgent({ runId: crypto.randomUUID() });
 }
 
 async function handleFileChange(event: Event): Promise<void> {
@@ -48,6 +65,11 @@ async function handleFileChange(event: Event): Promise<void> {
   try {
     // 数据流：本地文件 + threadId → 后端 multipart 上传 → 文档绑定。
     uploaded.value = await uploadDocument(file, props.threadId);
+
+    // 上传完成后自动触发分组；不等待 run 结束，进度由聊天流展示。
+    void triggerGrouping().catch((error: unknown) => {
+      uploadError.value = `启动分析失败：${toErrorMessage(error)}`;
+    });
   } catch (error) {
     uploadError.value = toErrorMessage(error);
   } finally {
@@ -63,7 +85,7 @@ async function handleFileChange(event: Event): Promise<void> {
         <span class="status-dot is-ready" aria-hidden="true" />
         <div class="chat-pane-copy">
           <strong>标书分析助手</strong>
-          <span>上传 DOCX，输入招标要求</span>
+          <span>上传 DOCX 后自动解析并分组</span>
         </div>
       </div>
 
@@ -95,7 +117,7 @@ async function handleFileChange(event: Event): Promise<void> {
         📄 {{ uploaded.originalName }}
       </span>
       <span v-else class="chat-upload-hint">
-        先上传 DOCX，再在下方输入招标要求。
+        先上传 DOCX，上传后自动开始解析和分组。
       </span>
       <span v-if="uploadError" class="upload-error">{{ uploadError }}</span>
     </div>

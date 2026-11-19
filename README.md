@@ -2,12 +2,12 @@
 
 Vue 3 + SuperDoc 编辑器 + CopilotKit 聊天 + Express/Mastra 分析工作流。
 
-用户在聊天面板上传 DOCX、输入招标要求后，后端会：
+用户在聊天面板上传 DOCX 后，后端会自动：
 
 1. 用 `@superdoc/sdk` 无头解析文档，调用 `document.blocks.list({ includeText: true })`；
 2. 让 LLM 按章节/语义对块分组；
-3. 逐组判断操作：`modify`（修改）/ `fill`（填充）/ `noop`（不动）；
-4. 把每一步状态实时写进 CopilotKit 聊天，并把最终决策落盘。
+3. 把上传文件与 `groups.json` 保存到 `data/documents/{documentId}/`；
+4. 通过 CopilotKit 聊天实时汇报进度，不发送中间结果。
 
 左侧 SuperDoc 编辑器保留为独立功能，本期不参与分析流程。
 
@@ -26,21 +26,22 @@ Vue 3 + SuperDoc 编辑器 + CopilotKit 聊天 + Express/Mastra 分析工作流�
                                              │ /api（Vite proxy）
                                              ▼
 Express :8200 (server/index.ts)
-├─ POST /api/documents          multipart 上传，写入 data/uploads/
-├─ GET  /api/runs/:id           返回最终结果 JSON
+├─ POST /api/documents          multipart 上传，写入 data/documents/{documentId}/
+├─ GET  /api/runs/:id           返回分组结果 JSON
 ├─ GET  /api/health             health + provider 配置
 └─ /api/copilotkit              CopilotKit runtime（AG-UI）
       └─ BidWorkflowAgent：workflow 事件 → 聊天文本流
             ▼
       Mastra workflow
-      parse-document → group-blocks → foreach judge-group → finalize
+      parse-document → group-blocks → groups.json
 ```
 
 关键点：
 
+- 上传成功后，前端自动触发一次聊天 run；聊天中只出现“开始分析”和各步骤进度，不发送 block/分组明细。
 - 状态不另开 SSE/WebSocket。CopilotKit 与 runtime 本身走 AG-UI 流式协议；自定义 `AbstractAgent` 在 workflow 运行期间持续发送 `TEXT_MESSAGE_*`，聊天气泡实时更新。
 - `server/superdoc.ts` 是独立的 SuperDoc API 封装，workflow 只依赖 `SuperdocApi` 接口。
-- LLM 阶段通过 `structuredOutput` 输出 Zod 校验后的对象；分组失败重试一次，仍失败或分组结果不合法（未知/重复 ID、空分组、遗漏块）会终止整轮分析；单组判断失败会降级为 `noop` 并记录错误。
+- LLM 分组通过 `structuredOutput` 输出 Zod 校验后的对象；分组失败重试一次，仍失败或分组结果不合法（未知/重复 ID、空分组、遗漏块）会终止整轮分析。
 
 ## 技术栈
 
@@ -95,30 +96,27 @@ VLLM_API_KEY=EMPTY
 VLLM_MODEL=
 
 GROUP_PROVIDER=deepseek      # deepseek | vllm
-JUDGE_PROVIDER=deepseek      # deepseek | vllm
 
-MAX_GROUP_CHARS=8000
-JUDGE_CONCURRENCY=2
 UPLOAD_MAX_MB=25
 ```
 
-- 分组和逐组判断可以分别选择 provider；vLLM 的 `baseURL` 必须包含 `/v1`。
-- 当前默认都走 DeepSeek；vLLM 就绪后改 `GROUP_PROVIDER` / `JUDGE_PROVIDER` 即可。
+- 分组 provider 可选 `deepseek` 或 `vllm`；vLLM 的 `baseURL` 必须包含 `/v1`。
+- 当前默认走 DeepSeek；vLLM 就绪后改 `GROUP_PROVIDER` 即可。
 - `DEEPSEEK_API_KEY` 仍是占位值时服务能启动，health 会给出 warning；实际调用 LLM 会失败。
 
 ## 使用方式
 
 1. 在聊天面板点击「上传 DOCX」，选择待分析的 `.docx`；
-2. 在聊天框输入招标要求，例如：
-   > 请对照招标要求，检查技术方案与服务承诺章节；缺失的补全，不符合的改写，满足的保持不动。
-3. 聊天中会实时出现：解析 → 分组 → 逐组判断 → 最终汇总表；
-4. 结果同时落盘到 `data/runs/{runId}.json`，可通过 `GET /api/runs/{runId}` 查询。
+2. 上传完成后自动开始解析和分组，无需输入招标要求；
+3. 聊天中会实时出现：开始分析 → 解析进度 → 分组进度 → 完成提示；
+4. 上传文件保存到 `data/documents/{documentId}/{原文件名}`，分组结果保存到同目录的 `groups.json`；
+5. 运行记录同时落盘到 `data/runs/{runId}.json`，可通过 `GET /api/runs/{runId}` 查询。
 
 ## API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/health` | provider、模型、SuperDoc 状态与配置 warning |
+| `GET` | `/api/health` | 分组 provider、模型、SuperDoc 状态与配置 warning |
 | `POST` | `/api/documents` | multipart：`file` + `threadId`，返回 `documentId` |
 | `GET` | `/api/runs/:id` | 内存中或落盘的运行结果 |
 | `POST` | `/api/copilotkit/agent/default/run` | CopilotKit / AG-UI 聊天 run（SSE） |
@@ -151,14 +149,16 @@ server/
   chat.ts               # CopilotKit runtime + 自定义 AG-UI Agent
   analysis.ts           # 模型、Agent、workflow 组装与启动器
   workflow/
-    steps.ts            # parse / group / judge / finalize + 提示词
+    steps.ts            # parse / group + 分组提示词
     schemas.ts          # workflow Zod schema
-    grouping.ts         # 分组校验、JudgeInput 构造
+    grouping.ts         # 分组校验
 server/tests/           # 后端测试（镜像源码结构）
-shared/contracts.ts     # 前后端共享的决策/结果契约（不含 block 结构）
+shared/contracts.ts     # 前后端共享的分组结果契约（不含 block 结构）
 src/                    # Vue 前端
 scripts/                # Spike 与调试脚本
-data/                   # 上传文件与运行结果（gitignored）
+data/
+  documents/            # 每个文档一个目录：原 DOCX + groups.json
+  runs/                 # 运行记录（gitignored）
 ```
 
 ## 脚本
@@ -167,7 +167,7 @@ data/                   # 上传文件与运行结果（gitignored）
 | --- | --- |
 | `npm run dev` | Vite（5174） |
 | `npm run dev:server` | Express + Mastra（8200，watch + `.env`） |
-| `npm test` | 后端 Node test runner（69 个测试） |
+| `npm test` | 后端 Node test runner（62 个测试） |
 | `npm run typecheck` | `vue-tsc` + 服务端 `tsc` |
 | `npm run build` | 前端生产构建 |
 | `npm run spike:superdoc` | T0.1：SDK 无头解析样例 DOCX |
@@ -180,20 +180,20 @@ data/                   # 上传文件与运行结果（gitignored）
 - ✅ T0.1：`@superdoc/sdk@2.28.0` 在 Windows / Node 24 解析样例 DOCX 成功（262 块，189 个非空块）。
 - ✅ T0.3：自定义 AG-UI Agent 通过 CopilotKit Express 适配器输出 SSE 文本流。
 - ⏳ T0.2：Mastra / AI SDK 导入与 Agent 构造通过；真实 DeepSeek 结构化输出需要有效 Key。
-- ✅ `npm test`：69/69 通过。
+- ✅ `npm test`：62/62 通过。
 - ✅ `npm run typecheck`、`npm run build` 通过。
-- ✅ 端到端冒烟：上传 → 解析 → 分组 → 逐组判断（占位 Key 下降级）→ 汇总表 → `data/runs/*.json`（当时分组走了已移除的 fallback；当前版本分组失败会终止）。
+- ✅ 端到端冒烟：上传 → 解析 → 分组 → `data/documents/{documentId}/groups.json`。
 - ✅ Vite dev server 与 `/api` 代理联通（`/` 200，`/api/health` 经代理 200）。
 - ⏳ 浏览器手动检查：上传控件、聊天流、编辑器打开/导出、响应式布局。
-- ⏳ 真实 LLM 决策质量：需填入有效 `DEEPSEEK_API_KEY` 后复测。
+- ⏳ 真实 LLM 分组质量：需填入有效 `DEEPSEEK_API_KEY` 后复测。
 
 ## 已知限制
 
 - run 状态在内存；服务重启后已完成结果仍可从 `data/runs/` 读取，进行中的 run 会丢失；上传文档与 thread 绑定也需重新上传。
 - 表格只通过 `blocks.list` 的扁平文本参与分析；表格单元格结构/合并信息未单独提取。
-- 单组判断失败会降级为 `noop` 并带 `error` 字段，不代表该组真的无需修改。
-- 整篇 block list 一次性提交给分组 LLM；超大文档可能超出模型上下文；分组调用失败或输出不合法（未知/重复 ID、空分组、遗漏块）都会中止整轮分析，错误信息发送到聊天；逐组判断的组文本仍按 `MAX_GROUP_CHARS` 截断并标注。
-- 左侧编辑器与 workflow 结果尚未联动。
+- 整篇 block list 一次性提交给分组 LLM；超大文档可能超出模型上下文；分组调用失败或输出不合法（未知/重复 ID、空分组、遗漏块）都会中止整轮分析，错误信息发送到聊天。
+- 上传后的自动触发依赖前端聊天 runtime；若 runtime 不可用，文件已上传但不会自动分组。
+- 左侧编辑器与分组结果尚未联动。
 - `superdoc` / `@superdoc/sdk` 为 AGPL-3.0，`@superdoc/docx-engine` 有独立许可；分发前确认授权。
 
 ## 设计文档
