@@ -1,3 +1,4 @@
+/** 文件：steps.test.ts；覆盖：四个步骤、提示词构造与完整 workflow 编排。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Agent } from '@mastra/core/agent';

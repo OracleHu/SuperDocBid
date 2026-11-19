@@ -1,3 +1,4 @@
+/** 文件：http.test.ts；覆盖：health、上传、run 查询与错误映射。 */
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { access, mkdtemp, readdir, rm } from 'node:fs/promises';
