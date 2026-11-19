@@ -1,8 +1,8 @@
-/** 文件：grouping.test.ts；覆盖：分组严格校验、排序与 JudgeInput 构造。 */
+/** 文件：grouping.test.ts；覆盖：分组严格校验与排序。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SuperdocBlock } from '../../superdoc';
-import { buildJudgeInputs, normalizeGroups } from '../../workflow/grouping';
+import { normalizeGroups } from '../../workflow/grouping';
 import type { RawGroup } from '../../workflow/schemas';
 
 function block(
@@ -111,24 +111,4 @@ test('normalizeGroups rejects when the LLM returns no groups', () => {
     () => normalizeGroups(blocks, []),
     /未返回任何分组结果/,
   );
-});
-
-test('buildJudgeInputs joins text and truncates it with a note', () => {
-  const blocks = [block(0, 'a'.repeat(30)), block(1, 'b'.repeat(30))];
-  const groups = normalizeGroups(blocks, [{ title: '组', blockIds: ['b0', 'b1'] }]);
-
-  const inputs = buildJudgeInputs(groups, {
-    runId: 'r1',
-    requirements: '要求',
-    maxChars: 40,
-  });
-
-  assert.equal(inputs.length, 1);
-  assert.equal(inputs[0].runId, 'r1');
-  assert.equal(inputs[0].requirements, '要求');
-  assert.equal(inputs[0].groupId, 'g1');
-  assert.equal(inputs[0].blockIds.length, 2);
-  assert.ok(inputs[0].text.startsWith('a'.repeat(30)));
-  assert.match(inputs[0].text, /内容已截断/);
-  assert.ok(inputs[0].text.length < 200);
 });

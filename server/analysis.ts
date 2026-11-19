@@ -1,22 +1,19 @@
 /**
  * 文件：analysis.ts
- * 职责：模型与 Agent 创建、标书分析 workflow 组装、workflow 启动器。
- * 数据流：provider 配置 → 模型 → Agent → Mastra workflow → BidAnalysisResult。
+ * 职责：分组模型与 Agent 创建、两步 workflow 组装、workflow 启动器。
+ * 数据流：DOCX → 解析块 → LLM 分组 → GroupingResult。
  */
 import { Agent } from '@mastra/core/agent';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createWorkflow } from '@mastra/core/workflows';
-import type { BidAnalysisResult } from '../shared/contracts';
+import type { GroupingResult } from '../shared/contracts';
 import type { AppConfig, LlmProvider } from './config';
 import type { RunRegistry } from './state';
 import type { SuperdocApi } from './superdoc';
 import {
-  createFinalizeStep,
   createGroupBlocksStep,
-  createJudgeGroupStep,
   createParseDocumentStep,
   GROUPING_SYSTEM_PROMPT,
-  JUDGE_SYSTEM_PROMPT,
 } from './workflow/steps';
 import {
   WorkflowInputSchema,
@@ -24,10 +21,7 @@ import {
   type WorkflowInput,
 } from './workflow/schemas';
 
-/** 两个 LLM 阶段：分组与逐组判断。 */
-export type AgentStage = 'group' | 'judge';
-
-/** provider 配置 → AI SDK 模型；阶段路由决定使用 DeepSeek 还是 vLLM。 */
+/** provider 配置 → AI SDK 模型。 */
 export function modelForProvider(config: AppConfig, provider: LlmProvider) {
   if (provider === 'deepseek') {
     return createOpenAICompatible({
@@ -44,31 +38,18 @@ export function modelForProvider(config: AppConfig, provider: LlmProvider) {
   }).chatModel(config.vllm.model);
 }
 
-export function modelForStage(config: AppConfig, stage: AgentStage) {
-  const provider =
-    stage === 'group' ? config.groupProvider : config.judgeProvider;
-  return modelForProvider(config, provider);
-}
-
 export interface MastraWorkflowAgents {
   groupingAgent: Agent;
-  judgeAgent: Agent;
 }
 
-/** 组装 workflow 的两个 Agent；模型由 GROUP_PROVIDER / JUDGE_PROVIDER 决定。 */
+/** 组装分组的 Agent；模型由 GROUP_PROVIDER 决定。 */
 export function createMastraAgents(config: AppConfig): MastraWorkflowAgents {
   return {
     groupingAgent: new Agent({
       id: 'grouping-agent',
       name: 'Bid Grouping Agent',
       instructions: GROUPING_SYSTEM_PROMPT,
-      model: modelForStage(config, 'group'),
-    }),
-    judgeAgent: new Agent({
-      id: 'judge-agent',
-      name: 'Bid Judge Agent',
-      instructions: JUDGE_SYSTEM_PROMPT,
-      model: modelForStage(config, 'judge'),
+      model: modelForProvider(config, config.groupProvider),
     }),
   };
 }
@@ -85,11 +66,9 @@ export function createBidRuntime(options: CreateBidRuntimeOptions) {
   const { config, runs, superdocApi } = options;
   const agents = createMastraAgents(config);
   const bidAnalysisWorkflow = createBidWorkflow({
-    config,
     runs,
     superdocApi,
     groupingAgent: agents.groupingAgent,
-    judgeAgent: agents.judgeAgent,
   });
 
   return { bidAnalysisWorkflow };
@@ -115,11 +94,11 @@ function toError(error: unknown): Error {
 }
 
 /**
- * 数据流：AG-UI 请求 → 新建 Mastra run → 执行 workflow → BidAnalysisResult。
+ * 数据流：AG-UI 请求 → 新建 Mastra run → 执行 workflow → GroupingResult。
  * workflow 非 success 时抛出 Error，由 Agent 转成 RUN_ERROR。
  */
 export function createWorkflowStarter(workflow: BidAnalysisWorkflow) {
-  return async (input: WorkflowInput): Promise<BidAnalysisResult> => {
+  return async (input: WorkflowInput): Promise<GroupingResult> => {
     const run = await workflow.createRun();
     const output = await run.start({ inputData: input });
 
@@ -135,17 +114,15 @@ export function createWorkflowStarter(workflow: BidAnalysisWorkflow) {
 
 /** workflow 编排的依赖。 */
 export interface BidWorkflowDeps {
-  config: AppConfig;
   runs: RunRegistry;
   superdocApi: SuperdocApi;
   groupingAgent: Agent;
-  judgeAgent: Agent;
 }
 
 /**
- * 数据流：DOCX → 块 → 分组 → 逐组决策 → 统计/落盘。
+ * 数据流：DOCX → 块 → LLM 分组 → 落盘。
  *
- * 步骤依赖通过闭包注入，便于单测替换为 fake；Mastra 只负责编排与并发。
+ * 步骤依赖通过闭包注入，便于单测替换为 fake；Mastra 只负责编排。
  */
 export function createBidWorkflow(deps: BidWorkflowDeps) {
   const parseStep = createParseDocumentStep({
@@ -155,22 +132,14 @@ export function createBidWorkflow(deps: BidWorkflowDeps) {
   const groupStep = createGroupBlocksStep({
     runs: deps.runs,
     groupingAgent: deps.groupingAgent,
-    config: deps.config,
   });
-  const judgeStep = createJudgeGroupStep({
-    runs: deps.runs,
-    judgeAgent: deps.judgeAgent,
-  });
-  const finalizeStep = createFinalizeStep({ runs: deps.runs });
 
   return createWorkflow({
-    id: 'bid-analysis',
+    id: 'bid-grouping',
     inputSchema: WorkflowInputSchema,
     outputSchema: WorkflowOutputSchema,
   })
     .then(parseStep)
     .then(groupStep)
-    .foreach(judgeStep, { concurrency: deps.config.judgeConcurrency })
-    .then(finalizeStep)
     .commit();
 }

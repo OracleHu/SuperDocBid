@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { BidAnalysisResult } from '../../shared/contracts';
+import type { GroupingResult } from '../../shared/contracts';
 import {
   RunRegistry,
   readJson,
@@ -40,7 +40,6 @@ function createRun(registry: RunRegistry) {
   return registry.create({
     threadId: 'thread-1',
     documentId: 'doc-1',
-    requirements: '请补全技术方案。',
   });
 }
 
@@ -88,7 +87,7 @@ test('emit notifies subscribers until they unsubscribe', async () => {
 test('emit rejects an unknown run', async () => {
   await withRegistry(async (registry) => {
     assert.throws(
-      () => registry.emit('missing', { type: 'warning', message: 'x' }),
+      () => registry.emit('missing', { type: 'step_started', message: 'x' }),
       /不存在/,
     );
   });
@@ -97,31 +96,17 @@ test('emit rejects an unknown run', async () => {
 test('finish persists the result and stops accepting events', async () => {
   await withRegistry(async (registry, runsDir) => {
     const record = createRun(registry);
-    const result: BidAnalysisResult = {
+    const result: GroupingResult = {
       runId: record.runId,
       documentId: 'doc-1',
+      originalName: 'sample.docx',
+      documentPath: 'C:/data/documents/doc-1/sample.docx',
+      groupsPath: 'C:/data/documents/doc-1/groups.json',
       startedAt: NOW,
       finishedAt: NOW,
-      counts: { modify: 1, fill: 0, noop: 1 },
-      decisions: [
-        {
-          groupId: 'g1',
-          title: '技术方案',
-          action: 'modify',
-          reason: '缺少细节',
-          matchedRequirements: ['技术方案'],
-          suggestions: ['补充架构说明'],
-          blockIds: ['b1'],
-        },
-        {
-          groupId: 'g2',
-          title: '公司简介',
-          action: 'noop',
-          reason: '已满足',
-          matchedRequirements: [],
-          suggestions: [],
-          blockIds: ['b2'],
-        },
+      groups: [
+        { groupId: 'g1', title: '技术方案', blockIds: ['b1', 'b2'] },
+        { groupId: 'g2', title: '公司简介', blockIds: ['b3'] },
       ],
     };
 
@@ -137,15 +122,14 @@ test('finish persists the result and stops accepting events', async () => {
     );
     const persisted = JSON.parse(persistedText) as {
       status: string;
-      result: BidAnalysisResult;
+      result: GroupingResult;
       events: RunEvent[];
     };
     assert.equal(persisted.status, 'completed');
     assert.deepEqual(persisted.result, result);
     assert.deepEqual(persisted.events, []);
-    assert.ok(!persistedText.includes('C:/') && !persistedText.includes('C:\\'));
 
-    registry.emit(record.runId, { type: 'warning', message: 'late' });
+    registry.emit(record.runId, { type: 'step_started', message: 'late' });
     assert.equal(registry.get(record.runId)?.events.length, 0);
 
     assert.deepEqual(await registry.readPersisted(record.runId), {

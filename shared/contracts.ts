@@ -1,35 +1,25 @@
 import { z } from 'zod';
 
-export const GroupActionSchema = z.enum(['modify', 'fill', 'noop']);
-export type GroupAction = z.infer<typeof GroupActionSchema>;
-
-/** LLM 对单个分组给出的操作决策。 */
-export const GroupDecisionSchema = z.object({
+/** 一个校验后的分组：标题 + 指向原始 block 的 nodeId。 */
+export const GroupSchema = z.object({
   groupId: z.string().min(1),
   title: z.string().min(1),
-  action: GroupActionSchema,
-  reason: z.string().min(1),
-  matchedRequirements: z.array(z.string()).default([]),
-  suggestions: z.array(z.string()).default([]),
   blockIds: z.array(z.string()).min(1),
-  /** 单组 LLM 调用失败时记录原因；action 回退为 noop。 */
-  error: z.string().optional(),
 });
-export type GroupDecision = z.infer<typeof GroupDecisionSchema>;
+export type Group = z.infer<typeof GroupSchema>;
 
-export const BidAnalysisResultSchema = z.object({
+/** 两步分析（解析 + 分组）的最终结果，同时写入 groups.json。 */
+export const GroupingResultSchema = z.object({
   runId: z.string().min(1),
   documentId: z.string().min(1),
+  originalName: z.string().min(1),
+  documentPath: z.string().min(1),
+  groupsPath: z.string().min(1),
   startedAt: z.string().min(1),
   finishedAt: z.string().min(1),
-  counts: z.object({
-    modify: z.number().int().nonnegative(),
-    fill: z.number().int().nonnegative(),
-    noop: z.number().int().nonnegative(),
-  }),
-  decisions: z.array(GroupDecisionSchema),
+  groups: z.array(GroupSchema),
 });
-export type BidAnalysisResult = z.infer<typeof BidAnalysisResultSchema>;
+export type GroupingResult = z.infer<typeof GroupingResultSchema>;
 
 export const UploadedDocumentInfoSchema = z.object({
   documentId: z.string().min(1),

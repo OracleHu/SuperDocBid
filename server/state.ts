@@ -12,7 +12,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
-import type { BidAnalysisResult } from '../shared/contracts';
+import type { GroupingResult } from '../shared/contracts';
 
 export interface StoredDocument {
   documentId: string;
@@ -23,7 +23,7 @@ export interface StoredDocument {
   uploadedAt: string;
 }
 
-export type BindDocumentInput = Omit<StoredDocument, 'documentId'>;
+export type BindDocumentInput = StoredDocument;
 
 /**
  * 内存中的 thread → 上传文档绑定。
@@ -34,12 +34,7 @@ export class DocumentRegistry {
   private readonly byThread = new Map<string, string>();
 
   /** 绑定一个新上传文档，并覆盖该 thread 的旧绑定。 */
-  bind(input: BindDocumentInput): StoredDocument {
-    const stored: StoredDocument = {
-      documentId: randomUUID(),
-      ...input,
-    };
-
+  bind(stored: BindDocumentInput): StoredDocument {
     this.byId.set(stored.documentId, stored);
     this.byThread.set(stored.threadId, stored.documentId);
     return stored;
@@ -59,12 +54,7 @@ export class DocumentRegistry {
 
 export type RunStatus = 'running' | 'completed' | 'failed';
 
-export type RunEventType =
-  | 'step_started'
-  | 'step_completed'
-  | 'group_started'
-  | 'group_completed'
-  | 'warning';
+export type RunEventType = 'step_started' | 'step_completed';
 
 export interface RunEvent {
   type: RunEventType;
@@ -76,12 +66,11 @@ export interface RunRecord {
   runId: string;
   threadId: string;
   documentId: string;
-  requirements: string;
   status: RunStatus;
   startedAt: string;
   finishedAt?: string;
   events: RunEvent[];
-  result?: BidAnalysisResult;
+  result?: GroupingResult;
   error?: { message: string };
 }
 
@@ -93,7 +82,6 @@ export interface RunRegistryOptions {
 export interface CreateRunInput {
   threadId: string;
   documentId: string;
-  requirements: string;
 }
 
 type RunListener = (event: RunEvent) => void;
@@ -122,7 +110,6 @@ export class RunRegistry {
       runId: randomUUID(),
       threadId: input.threadId,
       documentId: input.documentId,
-      requirements: input.requirements,
       status: 'running',
       startedAt: this.now().toISOString(),
       events: [],
@@ -178,7 +165,7 @@ export class RunRegistry {
   }
 
   /** 标记运行完成并原子落盘。 */
-  async finish(runId: string, result: BidAnalysisResult): Promise<void> {
+  async finish(runId: string, result: GroupingResult): Promise<void> {
     const record = this.requireRun(runId);
     if (record.status !== 'running') {
       return;

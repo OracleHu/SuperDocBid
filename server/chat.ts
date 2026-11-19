@@ -1,7 +1,7 @@
 /**
  * 文件：chat.ts
  * 职责：CopilotKit runtime 与自定义 AG-UI Agent，把 workflow 事件写成聊天文本流。
- * 数据流：threadId → 上传文档 + 最后一条用户消息 → workflow → 文本流/汇总表。
+ * 数据流：threadId → 上传文档 → workflow → 进度文本流/完成提示。
  */
 import { randomUUID } from 'node:crypto';
 import { CopilotRuntime } from '@copilotkit/runtime/v2';
@@ -10,14 +10,10 @@ import { AbstractAgent } from '@ag-ui/client';
 import {
   EventType,
   type BaseEvent,
-  type Message,
   type RunAgentInput,
 } from '@ag-ui/core';
 import { Observable } from 'rxjs';
-import type {
-  BidAnalysisResult,
-  GroupAction,
-} from '../shared/contracts';
+import type { GroupingResult } from '../shared/contracts';
 import type { DocumentRegistry, RunRegistry } from './state';
 import type { WorkflowInput } from './workflow/schemas';
 
@@ -25,23 +21,7 @@ import type { WorkflowInput } from './workflow/schemas';
 export interface CopilotDeps {
   documents: DocumentRegistry;
   runs: RunRegistry;
-  startWorkflow: (input: WorkflowInput) => Promise<BidAnalysisResult>;
-}
-
-const ACTION_LABEL: Record<GroupAction, string> = {
-  modify: '修改',
-  fill: '填充',
-  noop: '不动',
-};
-
-/** 取最后一条用户消息作为招标要求文本。 */
-function extractRequirements(messages: Message[]): string {
-  const lastUserMessage = messages
-    .filter((message) => message.role === 'user')
-    .at(-1);
-  return typeof lastUserMessage?.content === 'string'
-    ? lastUserMessage.content.trim()
-    : '';
+  startWorkflow: (input: WorkflowInput) => Promise<GroupingResult>;
 }
 
 function errorMessage(error: unknown): string {
@@ -60,27 +40,13 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
-function summarizeCell(text: string): string {
-  const clipped = text.replace(/\s+/g, ' ').trim();
-  const safe = clipped.length > 100 ? `${clipped.slice(0, 100)}…` : clipped;
-  return safe.replace(/\|/g, '\\|');
-}
-
-/** 数据流：BidAnalysisResult → 聊天里的 Markdown 汇总表。 */
-function buildSummary(result: BidAnalysisResult): string {
-  const rows = result.decisions.map(
-    (decision, index) =>
-      `| ${index + 1}. ${summarizeCell(decision.title)} | ${ACTION_LABEL[decision.action]} | ${summarizeCell(decision.reason)} |`,
-  );
-
+/** 数据流：GroupingResult → 聊天里的完成提示（不展示分组明细）。 */
+function buildSummary(result: GroupingResult): string {
   return [
-    '### 分析完成',
+    '### 分组完成',
     '',
-    '| 分组 | 操作 | 理由 |',
-    '| --- | --- | --- |',
-    ...rows,
-    '',
-    `共 ${result.decisions.length} 组：修改 ${result.counts.modify}、填充 ${result.counts.fill}、不动 ${result.counts.noop}。`,
+    `共 ${result.groups.length} 组。`,
+    `结果已保存：${result.groupsPath}`,
     `运行 ID：${result.runId}`,
   ].join('\n');
 }
@@ -149,19 +115,11 @@ export class BidWorkflowAgent extends AbstractAgent {
         role: 'assistant',
       });
 
-      // 数据流：threadId → 上传文档；最后一条用户消息 → 招标要求。
+      // 数据流：threadId → 上传文档；上传后前端自动触发本次 run。
       const stored = documents.getForThread(input.threadId);
-      const requirements = extractRequirements(input.messages);
 
       if (!stored) {
-        append('请先在聊天面板上传 DOCX 文件，然后输入招标要求。');
-        finishRun();
-        return;
-      }
-      if (requirements === '') {
-        append(
-          '请输入招标要求（例如：补全技术方案、统一术语、检查缺失章节）。',
-        );
+        append('请先在聊天面板上传 DOCX 文件。');
         finishRun();
         return;
       }
@@ -169,7 +127,6 @@ export class BidWorkflowAgent extends AbstractAgent {
       const record = runs.create({
         threadId: input.threadId,
         documentId: stored.documentId,
-        requirements,
       });
       append(`开始分析「${stored.originalName}」…\n`);
 
@@ -184,7 +141,7 @@ export class BidWorkflowAgent extends AbstractAgent {
             runId: record.runId,
             documentId: stored.documentId,
             documentPath: stored.path,
-            requirements,
+            originalName: stored.originalName,
           });
           append(`\n\n${buildSummary(result)}`);
           finishRun();

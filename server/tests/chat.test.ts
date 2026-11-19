@@ -1,4 +1,4 @@
-/** 文件：chat.test.ts；覆盖：AG-UI 事件流、缺失文档/要求、失败与 clone。 */
+/** 文件：chat.test.ts；覆盖：AG-UI 事件流、缺失文档、失败与 clone。 */
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
@@ -6,7 +6,7 @@ import test from 'node:test';
 import express from 'express';
 import { EventType, type BaseEvent, type RunAgentInput } from '@ag-ui/core';
 import type { Observable } from 'rxjs';
-import type { BidAnalysisResult } from '../../shared/contracts';
+import type { GroupingResult } from '../../shared/contracts';
 import type {
   CreateRunInput,
   DocumentRegistry,
@@ -23,37 +23,23 @@ import type { WorkflowInput } from '../workflow/schemas';
 const document = {
   documentId: 'doc-1',
   threadId: 'thread-1',
-  path: 'C:/uploads/sample.docx',
+  path: 'C:/data/documents/doc-1/sample.docx',
   originalName: 'sample.docx',
   size: 10,
   uploadedAt: '2026-11-18T12:00:00.000Z',
 };
 
-const analysisResult: BidAnalysisResult = {
+const groupingResult: GroupingResult = {
   runId: 'analysis-1',
   documentId: 'doc-1',
+  originalName: 'sample.docx',
+  documentPath: 'C:/data/documents/doc-1/sample.docx',
+  groupsPath: 'C:/data/documents/doc-1/groups.json',
   startedAt: '2026-11-18T12:00:00.000Z',
   finishedAt: '2026-11-18T12:00:02.000Z',
-  counts: { modify: 1, fill: 0, noop: 1 },
-  decisions: [
-    {
-      groupId: 'g1',
-      title: '技术方案',
-      action: 'modify',
-      reason: '缺少架构说明',
-      matchedRequirements: [],
-      suggestions: ['补充架构说明'],
-      blockIds: ['b0'],
-    },
-    {
-      groupId: 'g2',
-      title: '公司简介',
-      action: 'noop',
-      reason: '已满足',
-      matchedRequirements: [],
-      suggestions: [],
-      blockIds: ['b1'],
-    },
+  groups: [
+    { groupId: 'g1', title: '技术方案', blockIds: ['b0', 'b1'] },
+    { groupId: 'g2', title: '公司简介', blockIds: ['b2'] },
   ],
 };
 
@@ -174,7 +160,7 @@ test('CopilotKit runtime exposes the workflow agent over AG-UI', async () => {
     runs: fakes.runs,
     startWorkflow: async () => {
       emitStatus(fakes.listeners, '正在解析文档…');
-      return analysisResult;
+      return groupingResult;
     },
   });
 
@@ -201,7 +187,7 @@ test('CopilotKit runtime exposes the workflow agent over AG-UI', async () => {
     assert.equal(run.headers.get('content-type'), 'text/event-stream');
     assert.match(stream, /"type":"RUN_STARTED"/);
     assert.match(stream, /正在解析文档/);
-    assert.match(stream, /分析完成/);
+    assert.match(stream, /分组完成/);
     assert.match(stream, /"type":"RUN_FINISHED"/);
     assert.equal(fakes.failed.length, 0);
   } finally {
@@ -217,7 +203,7 @@ test('the chat asks for an upload before running the workflow', async () => {
     runs: fakes.runs,
     startWorkflow: async () => {
       workflowCalled = true;
-      return analysisResult;
+      return groupingResult;
     },
   });
 
@@ -253,8 +239,8 @@ test('streams workflow status and a final summary into the chat', async () => {
     startWorkflow: async (input) => {
       workflowInput = input;
       emitStatus(fakes.listeners, '正在解析文档…');
-      emitStatus(fakes.listeners, '判断完成：技术方案 → modify', 'group_completed');
-      return analysisResult;
+      emitStatus(fakes.listeners, '分组完成：2 组', 'step_completed');
+      return groupingResult;
     },
   });
 
@@ -266,23 +252,24 @@ test('streams workflow status and a final summary into the chat', async () => {
   assert.ok(events.some((event) => event.type === EventType.TEXT_MESSAGE_END));
 
   const text = textOf(events);
+  assert.match(text, /开始分析「sample\.docx」/);
   assert.match(text, /正在解析文档/);
-  assert.match(text, /判断完成：技术方案 → modify/);
-  assert.match(text, /分析完成/);
-  assert.match(text, /技术方案/);
-  assert.match(text, /修改/);
+  assert.match(text, /分组完成：2 组/);
+  assert.match(text, /### 分组完成/);
+  assert.match(text, /共 2 组/);
+  assert.match(text, /groups\.json/);
   assert.match(text, /analysis-1/);
+  assert.doesNotMatch(text, /技术方案/);
 
   assert.deepEqual(workflowInput, {
     runId: 'analysis-1',
     documentId: 'doc-1',
-    documentPath: 'C:/uploads/sample.docx',
-    requirements: '请补全技术方案。',
+    documentPath: 'C:/data/documents/doc-1/sample.docx',
+    originalName: 'sample.docx',
   });
   assert.deepEqual(fakes.created[0], {
     threadId: 'thread-1',
     documentId: 'doc-1',
-    requirements: '请补全技术方案。',
   });
   assert.equal(fakes.failed.length, 0);
 });
@@ -295,7 +282,7 @@ test('asks the user to upload a DOCX when the thread has no document', async () 
     runs: fakes.runs,
     startWorkflow: async () => {
       workflowCalled = true;
-      return analysisResult;
+      return groupingResult;
     },
   });
 
@@ -306,24 +293,6 @@ test('asks the user to upload a DOCX when the thread has no document', async () 
   assert.equal(workflowCalled, false);
   assert.deepEqual(fakes.failed, []);
   assert.equal(events.at(-1)?.type, EventType.RUN_FINISHED);
-});
-
-test('asks for requirements when the last user message is empty', async () => {
-  const fakes = createFakes();
-  let workflowCalled = false;
-  const agent = new BidWorkflowAgent({
-    documents: fakes.documents,
-    runs: fakes.runs,
-    startWorkflow: async () => {
-      workflowCalled = true;
-      return analysisResult;
-    },
-  });
-
-  const events = await collectEvents(agent.run(inputFor('thread-1', '   ')));
-
-  assert.match(textOf(events), /请输入招标要求/);
-  assert.equal(workflowCalled, false);
 });
 
 test('emits RUN_ERROR and marks the run failed when the workflow throws', async () => {
@@ -371,7 +340,7 @@ test('clone keeps dependencies usable', async () => {
     runs: fakes.runs,
     startWorkflow: async () => {
       workflowCalls += 1;
-      return analysisResult;
+      return groupingResult;
     },
   });
 

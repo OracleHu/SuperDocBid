@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
-import type { BidAnalysisResult } from '../../shared/contracts';
+import type { GroupingResult } from '../../shared/contracts';
 import { loadConfig } from '../config';
 import {
   createDocumentsRouter,
@@ -48,11 +48,7 @@ test('GET /api/health reports providers, models and SuperDoc state', async () =>
   assert.equal(status, 200);
   assert.equal(body.ok, true);
   assert.equal(body.groupProvider, 'deepseek');
-  assert.equal(body.judgeProvider, 'deepseek');
-  assert.deepEqual(body.models, {
-    group: 'deepseek-flash',
-    judge: 'deepseek-flash',
-  });
+  assert.deepEqual(body.models, { group: 'deepseek-flash' });
   assert.equal(body.superdoc, 'ready');
   assert.deepEqual(body.warnings, []);
 });
@@ -77,16 +73,18 @@ const DOCX_MIME =
 async function withUploadServer(
   run: (context: {
     baseURL: string;
-    uploadsDir: string;
+    documentsDir: string;
     registry: DocumentRegistry;
   }) => Promise<void>,
 ): Promise<void> {
-  const uploadsDir = await mkdtemp(path.join(tmpdir(), 'superdoc-uploads-'));
+  const documentsDir = await mkdtemp(
+    path.join(tmpdir(), 'superdoc-documents-'),
+  );
   const registry = new DocumentRegistry();
   const app = express();
   app.use(
     '/api/documents',
-    createDocumentsRouter({ uploadsDir, uploadMaxMb: 1, registry }),
+    createDocumentsRouter({ documentsDir, uploadMaxMb: 1, registry }),
   );
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -95,12 +93,12 @@ async function withUploadServer(
   try {
     await run({
       baseURL: `http://127.0.0.1:${port}`,
-      uploadsDir,
+      documentsDir,
       registry,
     });
   } finally {
     server.close();
-    await rm(uploadsDir, { recursive: true, force: true });
+    await rm(documentsDir, { recursive: true, force: true });
   }
 }
 
@@ -123,7 +121,7 @@ function formWithFile(
 }
 
 test('POST /api/documents stores a docx and binds it to the thread', async () => {
-  await withUploadServer(async ({ baseURL, uploadsDir, registry }) => {
+  await withUploadServer(async ({ baseURL, documentsDir, registry }) => {
     const response = await fetch(`${baseURL}/api/documents`, {
       method: 'POST',
       body: formWithFile('thread-1'),
@@ -144,7 +142,12 @@ test('POST /api/documents stores a docx and binds it to the thread', async () =>
     assert.ok(stored);
     assert.equal(stored.documentId, body.documentId);
     await access(stored.path);
-    assert.equal((await readdir(uploadsDir)).length, 1);
+    assert.equal(path.basename(stored.path), 'sample.docx');
+    assert.equal(
+      path.relative(documentsDir, stored.path),
+      path.join(body.documentId, 'sample.docx'),
+    );
+    assert.deepEqual(await readdir(documentsDir), [body.documentId]);
   });
 });
 
@@ -158,15 +161,14 @@ test('preserves UTF-8 original filenames', async () => {
 
     assert.equal(response.status, 201);
     assert.equal(body.originalName, '天津港标书.docx');
-    assert.equal(
-      registry.getForThread('thread-cn')?.originalName,
-      '天津港标书.docx',
-    );
+    const stored = registry.getForThread('thread-cn');
+    assert.equal(stored?.originalName, '天津港标书.docx');
+    assert.equal(path.basename(stored?.path ?? ''), '天津港标书.docx');
   });
 });
 
 test('re-uploading for the same thread replaces the binding', async () => {
-  await withUploadServer(async ({ baseURL, registry, uploadsDir }) => {
+  await withUploadServer(async ({ baseURL, registry, documentsDir }) => {
     const first = await fetch(`${baseURL}/api/documents`, {
       method: 'POST',
       body: formWithFile('thread-1'),
@@ -184,12 +186,12 @@ test('re-uploading for the same thread replaces the binding', async () => {
       registry.getForThread('thread-1')?.documentId,
       secondBody.documentId,
     );
-    assert.equal((await readdir(uploadsDir)).length, 2);
+    assert.equal((await readdir(documentsDir)).length, 2);
   });
 });
 
 test('rejects non-docx uploads', async () => {
-  await withUploadServer(async ({ baseURL, uploadsDir }) => {
+  await withUploadServer(async ({ baseURL, documentsDir }) => {
     const response = await fetch(`${baseURL}/api/documents`, {
       method: 'POST',
       body: formWithFile('thread-1', 'notes.txt', 'text/plain'),
@@ -198,12 +200,12 @@ test('rejects non-docx uploads', async () => {
 
     assert.equal(response.status, 400);
     assert.equal(body.code, 'INVALID_FILE');
-    assert.deepEqual(await readdir(uploadsDir), []);
+    assert.deepEqual(await readdir(documentsDir), []);
   });
 });
 
 test('rejects a missing threadId and removes the uploaded file', async () => {
-  await withUploadServer(async ({ baseURL, uploadsDir }) => {
+  await withUploadServer(async ({ baseURL, documentsDir }) => {
     const response = await fetch(`${baseURL}/api/documents`, {
       method: 'POST',
       body: formWithFile(undefined),
@@ -212,12 +214,12 @@ test('rejects a missing threadId and removes the uploaded file', async () => {
 
     assert.equal(response.status, 400);
     assert.equal(body.code, 'MISSING_THREAD_ID');
-    assert.deepEqual(await readdir(uploadsDir), []);
+    assert.deepEqual(await readdir(documentsDir), []);
   });
 });
 
 test('rejects files over the configured size limit', async () => {
-  await withUploadServer(async ({ baseURL, uploadsDir }) => {
+  await withUploadServer(async ({ baseURL, documentsDir }) => {
     const response = await fetch(`${baseURL}/api/documents`, {
       method: 'POST',
       body: formWithFile('thread-1', 'big.docx', DOCX_MIME, 2 * 1024 * 1024),
@@ -226,13 +228,14 @@ test('rejects files over the configured size limit', async () => {
 
     assert.equal(response.status, 413);
     assert.equal(body.code, 'FILE_TOO_LARGE');
-    assert.deepEqual(await readdir(uploadsDir), []);
+    assert.deepEqual(await readdir(documentsDir), []);
   });
 });
 
 test('DocumentRegistry exposes documents by id and thread', () => {
   const registry = new DocumentRegistry();
   const stored = registry.bind({
+    documentId: 'doc-a',
     threadId: 't1',
     path: 'C:/tmp/a.docx',
     originalName: 'a.docx',
@@ -288,24 +291,16 @@ async function withRunsServer(
   }
 }
 
-function resultFor(runId: string): BidAnalysisResult {
+function resultFor(runId: string): GroupingResult {
   return {
     runId,
     documentId: 'doc-1',
+    originalName: 'sample.docx',
+    documentPath: 'C:/data/documents/doc-1/sample.docx',
+    groupsPath: 'C:/data/documents/doc-1/groups.json',
     startedAt: '2026-11-18T12:00:00.000Z',
     finishedAt: '2026-11-18T12:00:00.000Z',
-    counts: { modify: 1, fill: 0, noop: 0 },
-    decisions: [
-      {
-        groupId: 'g1',
-        title: '技术方案',
-        action: 'modify',
-        reason: '缺少细节',
-        matchedRequirements: [],
-        suggestions: ['补充架构说明'],
-        blockIds: ['b1'],
-      },
-    ],
+    groups: [{ groupId: 'g1', title: '技术方案', blockIds: ['b1'] }],
   };
 }
 
@@ -314,19 +309,18 @@ test('GET /api/runs/:id returns an in-memory run', async () => {
     const record = registry.create({
       threadId: 't1',
       documentId: 'doc-1',
-      requirements: '要求',
     });
     await registry.finish(record.runId, resultFor(record.runId));
 
     const response = await fetch(`${baseURL}/api/runs/${record.runId}`);
     const body = (await response.json()) as {
       status: string;
-      result: BidAnalysisResult;
+      result: GroupingResult;
     };
 
     assert.equal(response.status, 200);
     assert.equal(body.status, 'completed');
-    assert.equal(body.result.counts.modify, 1);
+    assert.equal(body.result.groups.length, 1);
   });
 });
 
@@ -335,7 +329,6 @@ test('GET /api/runs/:id falls back to the persisted result in a cold process', a
     const record = registry.create({
       threadId: 't1',
       documentId: 'doc-1',
-      requirements: '要求',
     });
     await registry.finish(record.runId, resultFor(record.runId));
 
@@ -346,7 +339,7 @@ test('GET /api/runs/:id falls back to the persisted result in a cold process', a
       const response = await fetch(`${coldApp.baseURL}/api/runs/${record.runId}`);
       const body = (await response.json()) as {
         status: string;
-        result: BidAnalysisResult;
+        result: GroupingResult;
       };
 
       assert.equal(response.status, 200);
