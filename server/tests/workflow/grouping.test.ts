@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SuperdocBlock } from '../../superdoc';
-import {
-  buildJudgeInputs,
-  normalizeGroups,
-  type RawGroup,
-} from '../../workflow/grouping';
+import { buildJudgeInputs, normalizeGroups } from '../../workflow/grouping';
+import type { RawGroup } from '../../workflow/schemas';
 
 function block(
   ordinal: number,
