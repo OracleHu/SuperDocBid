@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
-import { loadConfig } from './config';
+import { loadConfig } from '../config';
 
 const baseEnv = {
   DEEPSEEK_API_KEY: 'sk-test-key',

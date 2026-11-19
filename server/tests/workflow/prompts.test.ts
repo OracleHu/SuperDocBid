@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { SuperdocBlock } from '../superdoc';
+import type { SuperdocBlock } from '../../superdoc';
 import {
   buildGroupingPrompt,
   buildJudgePrompt,
   GROUPING_SYSTEM_PROMPT,
   JUDGE_SYSTEM_PROMPT,
-} from './prompts';
+} from '../../workflow/prompts';
 
 const blocks: SuperdocBlock[] = [
   {
