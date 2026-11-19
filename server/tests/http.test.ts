@@ -13,7 +13,7 @@ import {
   createHealthRouter,
   createRunsRouter,
 } from '../routes';
-import { DocumentRegistry, RunRegistry } from '../services';
+import { DocumentRegistry, RunRegistry } from '../state';
 
 /* ------------------------------------------------------------------ */
 /* Health                                                              */

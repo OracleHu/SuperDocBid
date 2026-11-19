@@ -14,7 +14,7 @@ import type {
   BidAnalysisResult,
   GroupAction,
 } from '../shared/contracts';
-import type { DocumentRegistry, RunRegistry } from './services';
+import type { DocumentRegistry, RunRegistry } from './state';
 import type { WorkflowInput } from './workflow/schemas';
 
 export interface CopilotDeps {

@@ -5,7 +5,7 @@ import type {
   BidAnalysisResult,
   GroupDecision,
 } from '../../../shared/contracts';
-import type { RunEvent, RunRegistry } from '../../services';
+import type { RunEvent, RunRegistry } from '../../state';
 import type { SuperdocApi, SuperdocBlock } from '../../superdoc';
 import { createBidWorkflow } from '../../workflow/bidWorkflow';
 import type { JudgeInput, ParseOutput, WorkflowInput } from '../../workflow/schemas';

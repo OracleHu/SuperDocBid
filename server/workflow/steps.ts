@@ -1,5 +1,4 @@
 // workflow 的四个步骤：解析 → 分组 → 逐组判断 → 统计落盘。
-import path from 'node:path';
 import type { Agent } from '@mastra/core/agent';
 import { createStep } from '@mastra/core/workflows';
 import { z } from 'zod';
@@ -9,8 +8,7 @@ import {
   type GroupDecision,
 } from '../../shared/contracts';
 import type { AppConfig } from '../config';
-import { writeJsonAtomic } from '../lib/atomicJson';
-import type { RunRegistry } from '../services';
+import type { RunRegistry } from '../state';
 import type { SuperdocApi, SuperdocBlock } from '../superdoc';
 import {
   buildJudgeInputs,
@@ -73,18 +71,9 @@ export function createParseDocumentStep(deps: ParseDocumentDeps) {
         throw new Error('文档中没有可分析的文本块。');
       }
 
-      // 临时调试：把 SDK 原始结果原样写到当前工作目录。
-      const blocksDir = path.resolve('.');
-      const blocksFile = path.join(blocksDir, `${runId}.blocks.json`);
-      await writeJsonAtomic(blocksFile, result);
-      const displayPath = path
-        .relative(blocksDir, blocksFile)
-        .split(path.sep)
-        .join('/');
-
       runs.emit(runId, {
         type: 'step_completed',
-        message: `解析完成：${blocks.length} 个块（block JSON：${displayPath}）`,
+        message: `解析完成：${blocks.length} 个块`,
       });
 
       return { runId, documentId, requirements, blocks };

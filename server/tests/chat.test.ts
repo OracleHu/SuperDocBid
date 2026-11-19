@@ -11,7 +11,7 @@ import type {
   DocumentRegistry,
   RunEvent,
   RunRegistry,
-} from '../services';
+} from '../state';
 import {
   BidWorkflowAgent,
   createCopilotRouter,
