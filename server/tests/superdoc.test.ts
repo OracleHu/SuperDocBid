@@ -1,3 +1,4 @@
+/** 文件：superdoc.test.ts；覆盖：SuperDoc 封装与 SDK 原始参数透传。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {

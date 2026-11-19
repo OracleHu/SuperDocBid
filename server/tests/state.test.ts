@@ -1,3 +1,4 @@
+/** 文件：state.test.ts；覆盖：文档/运行注册表、事件订阅、原子 JSON 读写。 */
 import assert from 'node:assert/strict';
 import {
   mkdtemp,

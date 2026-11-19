@@ -1,3 +1,4 @@
+/** 文件：chat.test.ts；覆盖：AG-UI 事件流、缺失文档/要求、失败与 clone。 */
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';

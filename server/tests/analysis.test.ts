@@ -1,3 +1,4 @@
+/** 文件：analysis.test.ts；覆盖：模型选择、Agent 创建、workflow 启动器错误归一化。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadConfig } from '../config';

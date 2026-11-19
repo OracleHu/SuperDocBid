@@ -1,3 +1,4 @@
+/** 文件：config.test.ts；覆盖：环境变量校验、provider 路由、占位 Key 警告。 */
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';

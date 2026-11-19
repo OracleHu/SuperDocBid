@@ -1,3 +1,4 @@
+/** 文件：grouping.test.ts；覆盖：分组严格校验、排序与 JudgeInput 构造。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SuperdocBlock } from '../../superdoc';
