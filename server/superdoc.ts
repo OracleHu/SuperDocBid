@@ -1,7 +1,10 @@
-// 独立 SuperDoc API：Node 端无头解析 DOCX，返回 SDK 原始 block 结构。
+/**
+ * 文件：superdoc.ts
+ * 职责：SuperDoc SDK 的 Node 无头封装，串行执行 open → blocks.list → close。
+ * 数据流：DOCX 路径 → SDK 原始 block 列表（不做改写/过滤）。
+ */
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { createTool } from '@mastra/core/tools';
 import { SuperDocClient } from '@superdoc/sdk';
 import type { BoundDocApi } from '@superdoc/sdk';
 import { z } from 'zod';
@@ -101,27 +104,6 @@ export const SuperdocBlockSchema = z
       })
       .passthrough()
       .optional(),
-  })
-  .passthrough();
-
-export const ListBlocksResultSchema = z
-  .object({
-    total: z.number().int().nonnegative(),
-    blocks: z.array(SuperdocBlockSchema),
-    revision: z.string(),
-    reviewMode: z.enum(['final', 'original', 'redline']),
-  })
-  .passthrough();
-
-export const ListBlocksParamsSchema = z
-  .object({
-    includeText: z.boolean().optional(),
-    nodeIds: z.array(z.string()).optional(),
-    nodeTypes: z.array(SuperdocBlockTypeSchema).optional(),
-    offset: z.number().int().min(0).optional(),
-    limit: z.number().int().positive().optional(),
-    reviewMode: z.enum(['final', 'original', 'redline']).optional(),
-    in: z.unknown().optional(),
   })
   .passthrough();
 
@@ -255,42 +237,4 @@ export function createSuperdocApi(
   }
 
   return { open, listBlocks, close, readBlocks, dispose };
-}
-
-/* ------------------------------------------------------------------ */
-/* Mastra tool 适配层（本期未注册）                                    */
-/* ------------------------------------------------------------------ */
-
-export function createSuperdocTools(api: SuperdocApi) {
-  return {
-    superdoc_list_blocks: createTool({
-      id: 'superdoc_list_blocks',
-      title: 'List SuperDoc blocks',
-      description:
-        'List the top-level blocks of a DOCX with their original SuperDoc structure. includeText defaults to true so each block carries full text.',
-      inputSchema: ListBlocksParamsSchema.extend({
-        path: z
-          .string()
-          .min(1)
-          .describe('Absolute path to a .docx file on the server.'),
-        includeText: z
-          .boolean()
-          .default(true)
-          .describe('Include full flattened block text. Defaults to true.'),
-      }),
-      outputSchema: ListBlocksResultSchema,
-      execute: async (input) =>
-        api.readBlocks(input.path, {
-          includeText: input.includeText,
-          ...(input.nodeIds ? { nodeIds: input.nodeIds } : {}),
-          ...(input.nodeTypes ? { nodeTypes: input.nodeTypes } : {}),
-          ...(input.offset !== undefined ? { offset: input.offset } : {}),
-          ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          ...(input.reviewMode ? { reviewMode: input.reviewMode } : {}),
-          ...(input.in !== undefined
-            ? { in: input.in as ListBlocksParams['in'] }
-            : {}),
-        }),
-    }),
-  };
 }
