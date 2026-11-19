@@ -11,14 +11,12 @@ import type { AppConfig, LlmProvider } from './config';
 import type { RunRegistry } from './state';
 import type { SuperdocApi } from './superdoc';
 import {
-  GROUPING_SYSTEM_PROMPT,
-  JUDGE_SYSTEM_PROMPT,
-} from './workflow/prompts';
-import {
   createFinalizeStep,
   createGroupBlocksStep,
   createJudgeGroupStep,
   createParseDocumentStep,
+  GROUPING_SYSTEM_PROMPT,
+  JUDGE_SYSTEM_PROMPT,
 } from './workflow/steps';
 import {
   WorkflowInputSchema,
