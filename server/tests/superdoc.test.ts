@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createSuperdocApi,
-  createSuperdocTools,
   type ListBlocksParams,
   type SuperdocApi,
   type SuperdocBlocksListResult,
@@ -224,107 +223,4 @@ test('dispose closes open documents and disposes the host', async () => {
 
   assert.equal(fake.state.closeCalls, 2);
   assert.equal(fake.state.disposeCalls, 1);
-});
-
-/* ------------------------------------------------------------------ */
-/* Mastra tool                                                         */
-/* ------------------------------------------------------------------ */
-
-type ParseableSchema<T> = { parse: (value: unknown) => T };
-
-function createFakeApi() {
-  const calls: Array<{ path: string; options?: ListBlocksParams }> = [];
-  const result = {
-    total: 2,
-    blocks: [
-      {
-        ordinal: 0,
-        nodeId: 'a',
-        nodeType: 'paragraph',
-        textPreview: '',
-        text: '\n',
-        isEmpty: true,
-      },
-      {
-        ordinal: 1,
-        nodeId: 'b',
-        nodeType: 'paragraph',
-        textPreview: '内容',
-        text: '  内容  ',
-        isEmpty: false,
-      },
-    ],
-    reviewMode: 'final',
-    revision: '0',
-  } as unknown as SuperdocBlocksListResult;
-
-  const api: SuperdocApi = {
-    open: async () => {
-      throw new Error('open should not be called');
-    },
-    listBlocks: async () => {
-      throw new Error('listBlocks should not be called');
-    },
-    close: async () => undefined,
-    readBlocks: async (path, options) => {
-      calls.push({ path, options });
-      return result;
-    },
-    dispose: async () => undefined,
-  };
-
-  return { api, calls, result };
-}
-
-test('createSuperdocTools exposes includeText default true', () => {
-  const { api } = createFakeApi();
-  const tools = createSuperdocTools(api);
-  const tool = tools.superdoc_list_blocks;
-
-  assert.equal(tool.id, 'superdoc_list_blocks');
-  assert.match(tool.description ?? '', /original SuperDoc structure/i);
-
-  const parsed = (
-    tool.inputSchema as unknown as ParseableSchema<{ includeText: boolean }>
-  ).parse({ path: 'C:/tmp/sample.docx' });
-  assert.equal(parsed.includeText, true);
-});
-
-test('the tool forwards path and raw SDK params to readBlocks', async () => {
-  const { api, calls, result } = createFakeApi();
-  const tool = createSuperdocTools(api).superdoc_list_blocks;
-
-  const output = (await tool.execute!(
-    {
-      path: 'C:/tmp/sample.docx',
-      includeText: true,
-      nodeTypes: ['heading', 'paragraph'],
-      offset: 1,
-      limit: 20,
-      reviewMode: 'final',
-    },
-    {} as never,
-  )) as SuperdocBlocksListResult;
-
-  assert.deepEqual(calls, [
-    {
-      path: 'C:/tmp/sample.docx',
-      options: {
-        includeText: true,
-        nodeTypes: ['heading', 'paragraph'],
-        offset: 1,
-        limit: 20,
-        reviewMode: 'final',
-      },
-    },
-  ]);
-  // Mastra 会按 outputSchema 解析出新的对象，因此比较结构而不是引用。
-  assert.deepEqual(output, result);
-  assert.equal(output.blocks[0].text, '\n', 'tool must not trim/filter blocks');
-
-  const validated = (
-    tool.outputSchema as unknown as ParseableSchema<SuperdocBlocksListResult>
-  ).parse(output);
-  assert.equal(validated.blocks.length, 2);
-  assert.equal(validated.blocks[0].nodeId, 'a');
 });
