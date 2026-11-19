@@ -39,7 +39,7 @@ Express :8200 (server/index.ts)
 关键点：
 
 - 状态不另开 SSE/WebSocket。CopilotKit 与 runtime 本身走 AG-UI 流式协议；自定义 `AbstractAgent` 在 workflow 运行期间持续发送 `TEXT_MESSAGE_*`，聊天气泡实时更新。
-- `server/superdoc/` 是独立的 SuperDoc API 封装，workflow 只依赖 `SuperdocApi` 接口；`createSuperdocTools()` 已提供 Mastra tool 适配层，本期未注册。
+- `server/superdoc.ts` 是独立的 SuperDoc API 封装，workflow 只依赖 `SuperdocApi` 接口。
 - LLM 阶段通过 `structuredOutput` 输出 Zod 校验后的对象；分组失败重试一次，仍失败或分组结果不合法（未知/重复 ID、空分组、遗漏块）会终止整轮分析；单组判断失败会降级为 `noop` 并记录错误。
 
 ## 技术栈
@@ -126,7 +126,7 @@ UPLOAD_MAX_MB=25
 
 ## 独立 SuperDoc API
 
-`server/superdoc/` 不向 workflow 暴露 SDK 类型：
+`server/superdoc.ts` 不向 workflow 暴露 SDK 类型：
 
 ```ts
 const api = createSuperdocApi();
@@ -137,28 +137,24 @@ const result = await api.readBlocks('/absolute/path.docx', {
 
 - `readBlocks`：open → `blocks.list()` → close；
 - `listBlocks`：原样透传 SDK 参数 `nodeIds`、`nodeTypes`、`offset`、`limit`、`includeText`、`reviewMode`、`in`；
-- 返回值和 block 对象保持 SDK 原始结构：不改 `ordinal`、不重命名 `numbering.marker`、不 trim、不过滤空块；`includeText` 默认 `true`；
-- `createSuperdocTools(api)` 返回 `superdoc_list_blocks` Mastra tool，输入/输出同样是原始 block 结构，后续可直接注册给 Agent。
+- 返回值和 block 对象保持 SDK 原始结构：不改 `ordinal`、不重命名 `numbering.marker`、不 trim、不过滤空块；`includeText` 默认 `true`。
 
 ## 目录
 
 ```
 server/
-  index.ts              # 启动、优雅关闭
-  app.ts                # Express 装配
+  index.ts              # 启动入口
   config.ts             # env 校验、provider/model 名称
-  services.ts           # DocumentRegistry + RunRegistry
-  routes.ts             # health / documents / runs
-  mastra.ts             # 模型、Agent、workflow 启动器
-  copilot.ts            # CopilotRuntime + 自定义 AG-UI Agent
-  superdoc/index.ts     # 独立 SuperDoc API + Mastra tool 适配层
+  http.ts               # Express 装配 + health / documents / runs 路由
+  state.ts              # DocumentRegistry + RunRegistry + 原子 JSON 落盘
+  superdoc.ts           # 独立 SuperDoc API 封装
+  chat.ts               # CopilotKit runtime + 自定义 AG-UI Agent
+  analysis.ts           # 模型、Agent、workflow 组装与启动器
   workflow/
-    bidWorkflow.ts      # workflow 编排
-    steps.ts            # parse / group / judge / finalize
+    steps.ts            # parse / group / judge / finalize + 提示词
     schemas.ts          # workflow Zod schema
-    prompts.ts          # 分组/判断提示词
     grouping.ts         # 分组校验、JudgeInput 构造
-  lib/atomicJson.ts     # 原子 JSON 写入
+server/tests/           # 后端测试（镜像源码结构）
 shared/contracts.ts     # 前后端共享的决策/结果契约（不含 block 结构）
 src/                    # Vue 前端
 scripts/                # Spike 与调试脚本
@@ -171,7 +167,7 @@ data/                   # 上传文件与运行结果（gitignored）
 | --- | --- |
 | `npm run dev` | Vite（5174） |
 | `npm run dev:server` | Express + Mastra（8200，watch + `.env`） |
-| `npm test` | 后端 Node test runner（71 个测试） |
+| `npm test` | 后端 Node test runner（69 个测试） |
 | `npm run typecheck` | `vue-tsc` + 服务端 `tsc` |
 | `npm run build` | 前端生产构建 |
 | `npm run spike:superdoc` | T0.1：SDK 无头解析样例 DOCX |
@@ -184,7 +180,7 @@ data/                   # 上传文件与运行结果（gitignored）
 - ✅ T0.1：`@superdoc/sdk@2.28.0` 在 Windows / Node 24 解析样例 DOCX 成功（262 块，189 个非空块）。
 - ✅ T0.3：自定义 AG-UI Agent 通过 CopilotKit Express 适配器输出 SSE 文本流。
 - ⏳ T0.2：Mastra / AI SDK 导入与 Agent 构造通过；真实 DeepSeek 结构化输出需要有效 Key。
-- ✅ `npm test`：71/71 通过。
+- ✅ `npm test`：69/69 通过。
 - ✅ `npm run typecheck`、`npm run build` 通过。
 - ✅ 端到端冒烟：上传 → 解析 → 分组 → 逐组判断（占位 Key 下降级）→ 汇总表 → `data/runs/*.json`（当时分组走了已移除的 fallback；当前版本分组失败会终止）。
 - ✅ Vite dev server 与 `/api` 代理联通（`/` 200，`/api/health` 经代理 200）。
@@ -204,4 +200,5 @@ data/                   # 上传文件与运行结果（gitignored）
 
 - 本期设计/计划：`docs/superpowers/specs/2026-11-18-express-mastra-bid-workflow-design.md`
 - 本期任务清单：`docs/superpowers/plans/2026-11-18-express-mastra-bid-workflow.md`
+- Server 结构简化：`docs/superpowers/specs/2026-11-19-server-structure-simplification-design.md`、`docs/superpowers/plans/2026-11-19-server-structure-simplification.md`
 - 旧 CopilotKit 原型：`docs/superpowers/specs/2026-11-17-superdoc-vue3-copilotkit-design.md`
