@@ -1,7 +1,7 @@
 import type { Agent } from '@mastra/core/agent';
 import { createWorkflow } from '@mastra/core/workflows';
 import type { AppConfig } from '../config';
-import type { RunRegistry } from '../services';
+import type { RunRegistry } from '../state';
 import type { SuperdocApi } from '../superdoc';
 import { WorkflowInputSchema, WorkflowOutputSchema } from './schemas';
 import {

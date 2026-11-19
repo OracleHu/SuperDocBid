@@ -7,7 +7,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import type { UploadedDocumentInfo } from '../shared/contracts';
 import { modelNameFor, type AppConfig } from './config';
-import type { DocumentRegistry, RunRegistry } from './services';
+import type { DocumentRegistry, RunRegistry } from './state';
 
 export interface HealthRouterOptions {
   config: AppConfig;

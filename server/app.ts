@@ -12,7 +12,7 @@ import {
   createHealthRouter,
   createRunsRouter,
 } from './routes';
-import type { DocumentRegistry, RunRegistry } from './services';
+import type { DocumentRegistry, RunRegistry } from './state';
 import type { WorkflowInput } from './workflow/schemas';
 
 export interface AppDependencies {

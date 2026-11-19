@@ -3,7 +3,7 @@ import { Agent } from '@mastra/core/agent';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { BidAnalysisResult } from '../shared/contracts';
 import type { AppConfig, LlmProvider } from './config';
-import type { RunRegistry } from './services';
+import type { RunRegistry } from './state';
 import type { SuperdocApi } from './superdoc';
 import { createBidWorkflow } from './workflow/bidWorkflow';
 import {

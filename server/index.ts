@@ -4,7 +4,7 @@ import type { Server } from 'node:http';
 import { createApp } from './app';
 import { getConfig } from './config';
 import { createBidRuntime, createWorkflowStarter } from './mastra';
-import { DocumentRegistry, RunRegistry } from './services';
+import { DocumentRegistry, RunRegistry } from './state';
 import { createSuperdocApi } from './superdoc';
 
 async function shutdown(

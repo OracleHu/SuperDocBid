@@ -10,7 +10,7 @@
  * 不 trim、不改字段名、不过滤空 block。
  */
 import path from 'node:path';
-import { writeJsonAtomic } from '../server/lib/atomicJson';
+import { writeJsonAtomic } from '../server/state';
 import { createSuperdocApi } from '../server/superdoc';
 
 const DEFAULT_INPUT =
