@@ -1,3 +1,7 @@
+/**
+ * 文件：schemas.ts
+ * 职责：workflow 输入/输出与 LLM 结构化输出的 Zod 契约。
+ */
 import { z } from 'zod';
 import {
   BidAnalysisResultSchema,
@@ -58,5 +62,7 @@ export const JudgeOutputSchema = z.object({
 });
 export type JudgeOutput = z.infer<typeof JudgeOutputSchema>;
 
+/** foreach 的输入：GroupDecision 列表。 */
 export const GroupDecisionListSchema = z.array(GroupDecisionSchema);
+/** workflow 最终输出：BidAnalysisResult。 */
 export const WorkflowOutputSchema = BidAnalysisResultSchema;

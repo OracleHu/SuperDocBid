@@ -1,3 +1,7 @@
+/**
+ * 文件：config.ts
+ * 职责：环境变量读取与校验，产出全局唯一的 AppConfig。
+ */
 import path from 'node:path';
 
 export type LlmProvider = 'deepseek' | 'vllm';
@@ -28,6 +32,7 @@ export interface AppConfig {
 
 const PROVIDERS: readonly LlmProvider[] = ['deepseek', 'vllm'];
 
+/** 读取环境变量并 trim，空值回退到默认值。 */
 function readString(
   env: Record<string, string | undefined>,
   name: string,
@@ -36,6 +41,7 @@ function readString(
   return (env[name] ?? fallback).trim();
 }
 
+/** 校验 provider 只能是 deepseek 或 vllm。 */
 function parseProvider(
   env: Record<string, string | undefined>,
   name: string,
@@ -48,6 +54,7 @@ function parseProvider(
   return raw as LlmProvider;
 }
 
+/** 校验整数配置在允许范围内。 */
 function parseInteger(
   env: Record<string, string | undefined>,
   name: string,
@@ -72,10 +79,12 @@ function parseInteger(
   return value;
 }
 
+/** 返回 provider 对应的模型名。 */
 export function modelNameFor(config: AppConfig, provider: LlmProvider): string {
   return provider === 'deepseek' ? config.deepseek.model : config.vllm.model;
 }
 
+/** 判断密钥是否明显是占位值。 */
 export function isPlaceholderSecret(value: string): boolean {
   return /your[-_]?|placeholder|example|xxx/i.test(value);
 }
@@ -157,6 +166,7 @@ export function loadConfig(
 
 let cachedConfig: AppConfig | undefined;
 
+/** 读取并缓存进程环境配置。 */
 export function getConfig(): AppConfig {
   cachedConfig ??= loadConfig();
   return cachedConfig;

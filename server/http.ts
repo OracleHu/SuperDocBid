@@ -29,6 +29,7 @@ export interface HealthRouterOptions {
   superdoc: 'ready' | 'unavailable';
 }
 
+/** health 路由：返回 provider、模型、SuperDoc 状态与配置警告。 */
 export function createHealthRouter(options: HealthRouterOptions): Router {
   const { config, superdoc } = options;
   const router = Router();
@@ -67,6 +68,7 @@ function uploadError(code: string, message: string): Error {
   return error;
 }
 
+/** 上传路由：接收 multipart DOCX 并绑定到 threadId。 */
 export function createDocumentsRouter(
   options: DocumentsRouterOptions,
 ): Router {
@@ -197,6 +199,7 @@ export interface RunsRouterOptions {
   runs: RunRegistry;
 }
 
+/** run 查询路由：优先读内存，进程重启后回退读取落盘结果。 */
 export function createRunsRouter(options: RunsRouterOptions): Router {
   const { runs } = options;
   const router = Router();
