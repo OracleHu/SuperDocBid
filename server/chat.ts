@@ -1,4 +1,8 @@
-// CopilotKit runtime + AG-UI Agent：把 workflow 事件写成聊天文本流。
+/**
+ * 文件：chat.ts
+ * 职责：CopilotKit runtime 与自定义 AG-UI Agent，把 workflow 事件写成聊天文本流。
+ * 数据流：threadId → 上传文档 + 最后一条用户消息 → workflow → 文本流/汇总表。
+ */
 import { randomUUID } from 'node:crypto';
 import { CopilotRuntime } from '@copilotkit/runtime/v2';
 import { createCopilotExpressHandler } from '@copilotkit/runtime/v2/express';

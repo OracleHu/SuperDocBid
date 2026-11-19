@@ -16,7 +16,7 @@ import {
   BidWorkflowAgent,
   createCopilotRouter,
   type CopilotDeps,
-} from '../copilot';
+} from '../chat';
 import type { WorkflowInput } from '../workflow/schemas';
 
 const document = {
