@@ -4,17 +4,17 @@ import type { Agent } from '@mastra/core/agent';
 import type {
   BidAnalysisResult,
   GroupDecision,
-} from '../../shared/contracts';
-import type { RunEvent, RunRegistry } from '../services';
-import type { SuperdocApi, SuperdocBlock } from '../superdoc';
-import { createBidWorkflow } from './bidWorkflow';
-import type { JudgeInput, ParseOutput, WorkflowInput } from './schemas';
+} from '../../../shared/contracts';
+import type { RunEvent, RunRegistry } from '../../services';
+import type { SuperdocApi, SuperdocBlock } from '../../superdoc';
+import { createBidWorkflow } from '../../workflow/bidWorkflow';
+import type { JudgeInput, ParseOutput, WorkflowInput } from '../../workflow/schemas';
 import {
   createFinalizeStep,
   createGroupBlocksStep,
   createJudgeGroupStep,
   createParseDocumentStep,
-} from './steps';
+} from '../../workflow/steps';
 
 type RecordedEvent = { runId: string; event: Omit<RunEvent, 'at'> };
 

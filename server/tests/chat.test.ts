@@ -5,19 +5,19 @@ import test from 'node:test';
 import express from 'express';
 import { EventType, type BaseEvent, type RunAgentInput } from '@ag-ui/core';
 import type { Observable } from 'rxjs';
-import type { BidAnalysisResult } from '../shared/contracts';
+import type { BidAnalysisResult } from '../../shared/contracts';
 import type {
   CreateRunInput,
   DocumentRegistry,
   RunEvent,
   RunRegistry,
-} from './services';
+} from '../services';
 import {
   BidWorkflowAgent,
   createCopilotRouter,
   type CopilotDeps,
-} from './copilot';
-import type { WorkflowInput } from './workflow/schemas';
+} from '../copilot';
+import type { WorkflowInput } from '../workflow/schemas';
 
 const document = {
   documentId: 'doc-1',

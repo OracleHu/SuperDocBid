@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadConfig } from './config';
+import { loadConfig } from '../config';
 import {
   createMastraAgents,
   createWorkflowStarter,
   modelForStage,
   type BidAnalysisWorkflow,
-} from './mastra';
+} from '../mastra';
 
 const deepseekConfig = loadConfig({
   DEEPSEEK_API_KEY: 'sk-test-key',

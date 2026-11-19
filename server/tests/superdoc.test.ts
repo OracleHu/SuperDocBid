@@ -8,7 +8,7 @@ import {
   type SuperdocBlocksListResult,
   type SuperdocSdkClient,
   type SuperdocSdkDocument,
-} from './index';
+} from '../superdoc';
 
 /* ------------------------------------------------------------------ */
 /* API                                                                 */

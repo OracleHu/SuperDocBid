@@ -3,8 +3,8 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { BidAnalysisResult } from '../shared/contracts';
-import { RunRegistry, type RunEvent } from './services';
+import type { BidAnalysisResult } from '../../shared/contracts';
+import { RunRegistry, type RunEvent } from '../services';
 
 const NOW = '2026-11-18T12:00:00.000Z';
 
