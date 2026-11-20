@@ -84,75 +84,83 @@ async function withTempDir(run: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
-test('parse-document reads blocks with includeText and preserves raw fields', async () => {
-  const calls: unknown[] = [];
-  const rawBlocks = [
-    {
-      ordinal: 0,
-      nodeId: 'b0',
-      nodeType: 'heading',
-      textPreview: '技术方案',
-      text: '  技术方案\n',
-      isEmpty: false,
-      styleId: '2',
-      headingLevel: 1,
-      paragraphNumbering: { numId: 1, level: 1 },
-      numbering: { marker: '1.1', path: [1, 1], kind: 'ordered' },
-      extraField: 'keep-me',
-    },
-    {
-      ordinal: 1,
-      nodeId: 'b1',
-      nodeType: 'paragraph',
-      textPreview: '正文内容',
-      text: '正文内容',
-      isEmpty: false,
-    },
-  ] as unknown as SuperdocBlock[];
+test('parse-document preserves raw fields and saves blocks.json', async () => {
+  await withTempDir(async (dir) => {
+    const calls: unknown[] = [];
+    const rawBlocks = [
+      {
+        ordinal: 0,
+        nodeId: 'b0',
+        nodeType: 'heading',
+        textPreview: '技术方案',
+        text: '  技术方案\n',
+        isEmpty: false,
+        styleId: '2',
+        headingLevel: 1,
+        paragraphNumbering: { numId: 1, level: 1 },
+        numbering: { marker: '1.1', path: [1, 1], kind: 'ordered' },
+        extraField: 'keep-me',
+      },
+      {
+        ordinal: 1,
+        nodeId: 'b1',
+        nodeType: 'paragraph',
+        textPreview: '正文内容',
+        text: '正文内容',
+        isEmpty: false,
+      },
+    ] as unknown as SuperdocBlock[];
 
-  const superdocApi = {
-    readBlocks: async (filePath: string, options: unknown) => {
-      calls.push({ path: filePath, options });
-      return {
-        total: rawBlocks.length,
-        blocks: rawBlocks,
-        reviewMode: 'final',
-        revision: '0',
-      };
-    },
-  } as unknown as SuperdocApi;
-  const { runs, events } = createFakeRuns();
-  const step = createParseDocumentStep({ runs, superdocApi });
-  const input = workflowInputFor('C:/tmp');
+    const superdocApi = {
+      readBlocks: async (filePath: string, options: unknown) => {
+        calls.push({ path: filePath, options });
+        return {
+          total: rawBlocks.length,
+          blocks: rawBlocks,
+          reviewMode: 'final',
+          revision: '0',
+        };
+      },
+    } as unknown as SuperdocApi;
+    const { runs, events } = createFakeRuns();
+    const step = createParseDocumentStep({ runs, superdocApi });
+    const input = workflowInputFor(dir);
 
-  const output = await step.execute!({ inputData: input } as never);
+    const output = await step.execute!({ inputData: input } as never);
 
-  assert.deepEqual(calls, [
-    {
-      path: path.join('C:/tmp', 'sample.docx'),
-      options: { includeText: true },
-    },
-  ]);
-  assert.equal(
-    (output as ParseOutput).blocks,
-    rawBlocks,
-    'blocks must pass through by reference, not be remapped',
-  );
+    assert.deepEqual(calls, [
+      {
+        path: path.join(dir, 'sample.docx'),
+        options: { includeText: true },
+      },
+    ]);
+    assert.equal(
+      (output as ParseOutput).blocks,
+      rawBlocks,
+      'blocks must pass through by reference, not be remapped',
+    );
 
-  const first = (output as ParseOutput).blocks[0] as unknown as {
-    text: string;
-    paragraphNumbering: unknown;
-    extraField: string;
-  };
-  assert.equal(first.text, '  技术方案\n', 'text must not be trimmed');
-  assert.deepEqual(first.paragraphNumbering, { numId: 1, level: 1 });
-  assert.equal(first.extraField, 'keep-me');
+    const first = (output as ParseOutput).blocks[0] as unknown as {
+      text: string;
+      paragraphNumbering: unknown;
+      extraField: string;
+    };
+    assert.equal(first.text, '  技术方案\n', 'text must not be trimmed');
+    assert.deepEqual(first.paragraphNumbering, { numId: 1, level: 1 });
+    assert.equal(first.extraField, 'keep-me');
 
-  assert.deepEqual(
-    events.map((entry) => entry.event.type),
-    ['step_started', 'step_completed'],
-  );
-  assert.match(events[1].event.message, /2 个块/);
+    assert.deepEqual(
+      events.map((entry) => entry.event.type),
+      ['step_started', 'step_completed'],
+    );
+    assert.match(events[1].event.message, /2 个块/);
+
+    const persisted = JSON.parse(
+      await readFile(path.join(dir, 'blocks.json'), 'utf8'),
+    ) as { total: number; blocks: unknown[] };
+    assert.equal(persisted.total, rawBlocks.length);
+    assert.deepEqual(persisted.blocks, rawBlocks);
+  });
 });
 
 test('group-blocks writes groups.json and returns a GroupingResult', async () => {
@@ -251,6 +259,8 @@ test('buildGroupingPrompt includes every nodeId and full block text', () => {
 
   const prompt = buildGroupingPrompt(promptBlocks);
 
+  assert.match(prompt, /"ordinal":1/);
+  assert.match(prompt, /"ordinal":2/);
   assert.match(prompt, /"nodeId":"h1"/);
   assert.match(prompt, /"nodeId":"p1"/);
   assert.match(prompt, /"headingLevel":1/);
@@ -317,6 +327,10 @@ test('the composed workflow runs parse → group and returns a GroupingResult', 
       assert.equal(output.result.groupsPath, path.join(dir, 'groups.json'));
     }
     assert.equal(finished.length, 1);
+    const persistedBlocks = JSON.parse(
+      await readFile(path.join(dir, 'blocks.json'), 'utf8'),
+    ) as { total: number };
+    assert.equal(persistedBlocks.total, 2);
     assert.ok(await readFile(path.join(dir, 'groups.json'), 'utf8'));
   });
 });
@@ -362,6 +376,10 @@ test('the composed workflow fails when grouping is invalid', async () => {
 
     assert.equal(output.status, 'failed');
     assert.equal(finished.length, 0, 'grouping failure must not persist');
+    assert.ok(
+      await readFile(path.join(dir, 'blocks.json'), 'utf8'),
+      'parse result must be saved even when grouping fails',
+    );
     await assert.rejects(() => readFile(path.join(dir, 'groups.json')));
   });
 });
