@@ -33,16 +33,16 @@ export const GROUPING_SYSTEM_PROMPT = `你是投标文件结构分析助手。�
 5. 每组标题简洁（不超过 30 个汉字），能概括该组内容。
 6. 不要输出解释性文字，只输出符合 schema 的 JSON。`;
 
-/** 数据流：整篇块 → JSON 大纲（ordinal/text 原样），一次性交给分组 LLM。 */
+/** 数据流：整篇块 → 精简 JSON 大纲，一次性交给分组 LLM。 */
 export function buildGroupingPrompt(blocks: SuperdocBlock[]): string {
   const outline = blocks.map((block) => ({
     ordinal: block.ordinal,
     nodeId: block.nodeId,
     nodeType: block.nodeType,
-    ...(block.headingLevel !== undefined
-      ? { headingLevel: block.headingLevel }
-      : {}),
-    ...(block.numbering ? { numbering: block.numbering } : {}),
+    headingLevel: block.headingLevel,
+    numberingMarker: block.numbering?.marker,
+    styleId: block.styleId,
+    isEmpty: block.isEmpty,
     text: block.text ?? block.textPreview ?? '',
   }));
 
