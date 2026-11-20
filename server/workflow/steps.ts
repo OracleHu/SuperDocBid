@@ -1,7 +1,7 @@
 /**
  * 文件：steps.ts
  * 职责：标书分析的两个 workflow 步骤（解析、分组）与分组提示词。
- * 数据流：DOCX → 块 → LLM 分组 → groups.json。
+ * 数据流：DOCX → blocks.json → LLM 分组 → groups.json。
  */
 import path from 'node:path';
 import type { Agent } from '@mastra/core/agent';
@@ -26,16 +26,17 @@ export const GROUPING_SYSTEM_PROMPT = `你是投标文件结构分析助手。�
 任务：按照文档原始顺序，把块分组成语义章节。
 
 硬性规则：
-1. 只能使用给定的 nodeId，不得编造 ID。
+1. 只能使用给定的 ordinal 和 nodeId，不得编造。
 2. 每个块必须恰好属于一个分组；不得遗漏；不得重复；不得返回空分组。
 3. 保持文档顺序；分组必须是连续的块。
 4. 优先按标题、编号和章节结构分组；没有标题时按主题分组。
 5. 每组标题简洁（不超过 30 个汉字），能概括该组内容。
 6. 不要输出解释性文字，只输出符合 schema 的 JSON。`;
 
-/** 数据流：整篇块 → JSON 大纲（text 原样），一次性交给分组 LLM。 */
+/** 数据流：整篇块 → JSON 大纲（ordinal/text 原样），一次性交给分组 LLM。 */
 export function buildGroupingPrompt(blocks: SuperdocBlock[]): string {
   const outline = blocks.map((block) => ({
+    ordinal: block.ordinal,
     nodeId: block.nodeId,
     nodeType: block.nodeType,
     ...(block.headingLevel !== undefined
@@ -47,7 +48,7 @@ export function buildGroupingPrompt(blocks: SuperdocBlock[]): string {
 
   return [
     '请对整个文档的块分组。',
-    '输出格式：{"groups":[{"title":"分组标题","blockIds":["nodeId1","nodeId2"]}]}',
+    '输出格式：{"groups":[{"title":"分组标题", "blockIds":["nodeId1","nodeId2"]}]}',
     '块列表 JSON：',
     JSON.stringify(outline),
   ].join('\n\n');
@@ -95,9 +96,13 @@ export function createParseDocumentStep(deps: ParseDocumentDeps) {
         throw new Error('文档中没有可分析的文本块。');
       }
 
+      // 数据流：SDK 原始解析结果 → data/documents/{documentId}/blocks.json。
+      const blocksPath = path.join(path.dirname(documentPath), 'blocks.json');
+      await writeJsonAtomic(blocksPath, result);
+
       runs.emit(runId, {
         type: 'step_completed',
-        message: `解析完成：${blocks.length} 个块`,
+        message: `解析完成：${blocks.length} 个块（blocks.json 已保存）`,
       });
 
       return { runId, documentId, documentPath, originalName, blocks };
@@ -115,8 +120,8 @@ export interface GroupBlocksDeps {
   groupingAgent: Agent;
 }
 
-/** 调用分组 LLM；失败重试一次，仍失败则抛错。 */
-async function generateGroups(
+/** 向分组 LLM 请求原始 block 分组；失败重试一次，仍失败则抛错。 */
+async function generateBlockGroups(
   agent: Agent,
   prompt: string,
 ): Promise<RawGroup[]> {
@@ -158,7 +163,7 @@ export function createGroupBlocksStep(deps: GroupBlocksDeps) {
       runs.emit(runId, { type: 'step_started', message: '正在分组…' });
 
       // 数据流：整篇 block list 一次性交给 LLM；不合法直接终止。
-      const rawGroups: RawGroup[] = await generateGroups(
+      const rawGroups: RawGroup[] = await generateBlockGroups(
         groupingAgent,
         buildGroupingPrompt(blocks),
       );

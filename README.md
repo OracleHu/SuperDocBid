@@ -6,7 +6,7 @@ Vue 3 + SuperDoc 编辑器 + CopilotKit 聊天 + Express/Mastra 分析工作流�
 
 1. 用 `@superdoc/sdk` 无头解析文档，调用 `document.blocks.list({ includeText: true })`；
 2. 让 LLM 按章节/语义对块分组；
-3. 把上传文件与 `groups.json` 保存到 `data/documents/{documentId}/`；
+3. 把上传文件、解析结果 `blocks.json` 与分组结果 `groups.json` 保存到 `data/documents/{documentId}/`；
 4. 通过 CopilotKit 聊天实时汇报进度，不发送中间结果。
 
 左侧 SuperDoc 编辑器保留为独立功能，本期不参与分析流程。
@@ -109,7 +109,7 @@ UPLOAD_MAX_MB=25
 1. 在聊天面板点击「上传 DOCX」，选择待分析的 `.docx`；
 2. 上传完成后自动开始解析和分组，无需输入招标要求；
 3. 聊天中会实时出现：开始分析 → 解析进度 → 分组进度 → 完成提示；
-4. 上传文件保存到 `data/documents/{documentId}/{原文件名}`，分组结果保存到同目录的 `groups.json`；
+4. 上传文件保存到 `data/documents/{documentId}/{原文件名}`，解析结果保存到同目录的 `blocks.json`，分组结果保存到 `groups.json`；
 5. 运行记录同时落盘到 `data/runs/{runId}.json`，可通过 `GET /api/runs/{runId}` 查询。
 
 ## API
@@ -157,7 +157,7 @@ shared/contracts.ts     # 前后端共享的分组结果契约（不含 block �
 src/                    # Vue 前端
 scripts/                # Spike 与调试脚本
 data/
-  documents/            # 每个文档一个目录：原 DOCX + groups.json
+  documents/            # 每个文档一个目录：原 DOCX + blocks.json + groups.json
   runs/                 # 运行记录（gitignored）
 ```
 
