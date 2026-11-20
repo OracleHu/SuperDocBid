@@ -252,19 +252,45 @@ test('buildGroupingPrompt includes every nodeId and full block text', () => {
     block(1, 'h1', '技术方案', {
       nodeType: 'heading',
       headingLevel: 1,
+      styleId: '3',
+      isEmpty: false,
       numbering: { marker: '1', path: [1], kind: 'ordered' },
     }),
     block(2, 'p1', 'x'.repeat(2000)),
   ];
 
   const prompt = buildGroupingPrompt(promptBlocks);
+  const outline = JSON.parse(
+    prompt.slice(prompt.indexOf('块列表 JSON：') + '块列表 JSON：'.length).trim(),
+  ) as Array<Record<string, unknown>>;
 
   assert.match(prompt, /"ordinal":1/);
   assert.match(prompt, /"ordinal":2/);
   assert.match(prompt, /"nodeId":"h1"/);
   assert.match(prompt, /"nodeId":"p1"/);
   assert.match(prompt, /"headingLevel":1/);
-  assert.match(prompt, /"numbering":\{"marker":"1"/);
+  assert.match(prompt, /"numberingMarker":"1"/);
+  assert.deepEqual(outline[0], {
+    ordinal: 1,
+    nodeId: 'h1',
+    nodeType: 'heading',
+    headingLevel: 1,
+    numberingMarker: '1',
+    styleId: '3',
+    isEmpty: false,
+    text: '技术方案',
+  });
+  assert.deepEqual(Object.keys(outline[0]).sort(), [
+    'headingLevel',
+    'isEmpty',
+    'nodeId',
+    'nodeType',
+    'numberingMarker',
+    'ordinal',
+    'styleId',
+    'text',
+  ]);
+  assert.ok(!prompt.includes('"numbering":'), 'raw numbering must be omitted');
   assert.ok(
     prompt.includes('x'.repeat(2000)),
     'full block text must be sent, not truncated',
