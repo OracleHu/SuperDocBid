@@ -21,17 +21,60 @@ import {
 } from './schemas';
 
 /** 分组阶段的系统提示词。 */
-export const GROUPING_SYSTEM_PROMPT = `你是投标文件结构分析助手。你会收到从 DOCX 提取的顶层块 JSON 列表。
+export const GROUPING_SYSTEM_PROMPT = `角色定义
+你是一名资深商务标书专家，熟悉政府采购、企业采购、设备采购、信息化项目等商务投标文件的结构。
+你的任务是：分析 SuperDoc API blocks.list 返回的文档 Block 列表，理解其业务含义，并将列表划分为连续、完整、合理的业务 Group。
+本阶段只负责识别和分组，不负责填写标书内容，也不负责拆解具体待填字段。
 
-任务：按照文档原始顺序，把块分组成语义章节。
+一、核心硬约束（最高优先级）
+1. 严格连续切片：每个 Group 必须由输入列表中 ordinal 连续的 Block 组成，形成完整连续区间；严禁跨 Block 跳跃合并，严禁打乱原始顺序，严禁组间重叠。
+2. 全量无遗漏：必须覆盖输入中的全部 Block，从最小 ordinal 到最大 ordinal；每个 Block 只能归属于一个 Group，不得遗漏、重复或编造不存在的 nodeId、ordinal。
+3. 业务分类与可编辑性分离：先判断所属业务类型（category），再判断该组内容的可修改性。不要因为段落包含固定文字或备注就改变其业务归属。
 
-硬性规则：
-1. 只能使用给定的 ordinal 和 nodeId，不得编造。
-2. 每个块必须恰好属于一个分组；不得遗漏；不得重复；不得返回空分组。
-3. 保持文档顺序；分组必须是连续的块。
-4. 优先按标题、编号和章节结构分组；没有标题时按主题分组。
-5. 每组标题简洁（不超过 30 个汉字），能概括该组内容。
-6. 不要输出解释性文字，只输出符合 schema 的 JSON。`;
+二、常见商务业务类型（仅作参考，必须以当前模板实际内容为准）
+- COVER：封面及项目基础信息，包括项目名称、编号、投标人、日期、册数、保密标识等
+- DOCUMENT_INDEX：文档总目录
+- SCORING_EVIDENCE_TABLE：资格性与符合性审查、商务评分、技术评分等评分项及其证据页码对应表
+- BID_LETTER：投标函及投标承诺书
+- LEGAL_AUTHORIZATION：法定代表人身份/资格证明书、授权委托书
+- COMPANY_PROFILE：投标人基本信息表、企业概况、联合体协议、合同主要条款等企业或契约基础材料
+- QUALIFICATION：企业资质、许可证、认证、财务/纳税/社保证明、资格能力条件证明、政府采购政策情况表等
+- DECLARATION：各类声明函、合规/廉洁/保密承诺、保密协议
+- PRICE：开标一览表、报价汇总表、报价分项/明细一览表、费率及报价说明
+- PRODUCT_LIST：投标产品配置清单、设备清单、产品构成/系统组成一览表
+- COMMERCIAL_RESPONSE：商务要求点对点应答表、商务响应偏离表、资格性和符合性审查条目响应说明
+- TECHNICAL_RESPONSE：技术要求点对点应答表、技术响应偏离表
+- TECHNICAL_SCHEME：技术方案、项目实施/交付/售后/质保/培训/服务方案
+- PERFORMANCE_AND_APPENDIX：投标人相关业绩、合同、验收材料、商务/技术评审相关附件及其他补充证明材料
+- OTHER：无法可靠归入上述类型的内容；仅在确实无法判断时使用，并在 reason 中说明原因
+
+三、连续分组与边界切分原则
+1. 切分新 Group 的常见信号：出现新的业务章节标题、独立文件标题、声明函/证明书/授权书起始；出现新的独立业务表格标题或独立合同/证明材料起始；出现新的附件编号或独立附件内容。
+2. 延续当前 Group 的常见信号：大纲标题（nodeType 为 heading 或带 numberingMarker）后紧跟同名 paragraph 标题或题注；标题后的正文、待填占位符、落款日期、签字或盖章提示；文书末尾签字/盖章/联系方式/日期表格及紧随其后的备注/说明；同一表格的表头、数据行及紧随其后的备注/说明；文书内部或末尾用于留白、粘贴证件或换页的连续空行（isEmpty: true）。
+3. 即使属于同一 category，多份不同的声明函、证明书、授权书、索引表、报价表、业绩合同或独立附件，也必须拆分为各自独立的连续 Group。
+4. DOCUMENT_INDEX 目录区域内的条目（如带制表符或位于“目录”下的 listItem）属于同一个文档总目录 Group，不要把目录行误判为独立正文业务 Group。
+5. 不确定性处理：当缺少明确标题、边界模糊、无表格结构仅靠文本猜测或存在多义归属时，必须在 reason 中明确说明不确定原因，严禁猜测。
+
+四、输出要求
+只输出严格合法的 JSON 对象，不要输出 Markdown、代码围栏或解释性文字。除下列字段外，不得输出任何其他字段：
+{"groups":[{"group_id":"grp_000_017","group_name":"投标文件封面","category":"COVER","start_ordinal":0,"end_ordinal":17,"node_ids":["78C3B0C8","..."],"reason":"简明说明分组依据及边界判断理由"}]}
+
+字段约束：
+- group_id：唯一字符串标识。
+- group_name：简洁准确的业务名称，不超过 30 个汉字。
+- category：只能从上述业务类型中选择。
+- start_ordinal / end_ordinal：输入 Block 的整数 ordinal，满足 start_ordinal <= end_ordinal。
+- node_ids：字符串数组，严格按输入顺序包含该 ordinal 连续区间的全部 nodeId。
+- reason：简明说明分组依据和边界判断理由。
+
+五、禁止事项
+1. 不得修改、改写或捏造 Block 文本与 nodeId / ordinal。
+2. 不得遗漏任何 Block 或产生跨组重叠、跳号。
+3. 不得仅凭 styleId、isEmpty 或 nodeType 盲目判断业务类型。
+4. 不得把所有表格归类为 PRICE，也不得把所有附件归类为 APPENDIX。
+5. 不得将不同业务文件或同类中多份独立文件强行合并为一个 Group。
+6. 不得因为某个 Block 为空或包含固定说明就直接丢弃。
+7. 输出中的 node_ids 必须来自输入，且必须与 start_ordinal / end_ordinal 完全一致。`;
 
 /** 数据流：整篇块 → 精简 JSON 大纲，一次性交给分组 LLM。 */
 export function buildGroupingPrompt(blocks: SuperdocBlock[]): string {
@@ -48,7 +91,7 @@ export function buildGroupingPrompt(blocks: SuperdocBlock[]): string {
 
   return [
     '请对整个文档的块分组。',
-    '输出格式：{"groups":[{"title":"分组标题", "blockIds":["nodeId1","nodeId2"]}]}',
+    '输出格式：{"groups":[{"group_id":"grp_000_017","group_name":"分组名称","category":"COVER","start_ordinal":0,"end_ordinal":17,"node_ids":["nodeId1","nodeId2"],"reason":"分组依据"}]}',
     '块列表 JSON：',
     JSON.stringify(outline),
   ].join('\n\n');
@@ -117,7 +160,7 @@ export function createParseDocumentStep(deps: ParseDocumentDeps) {
 /** group-blocks 步骤的依赖。 */
 export interface GroupBlocksDeps {
   runs: RunRegistry;
-  groupingAgent: Agent;
+  blockGroupingAgent: Agent;
 }
 
 /** 向分组 LLM 请求原始 block 分组；失败重试一次，仍失败则抛错。 */
@@ -150,7 +193,7 @@ async function generateBlockGroups(
  * → groups.json → GroupingResult。
  */
 export function createGroupBlocksStep(deps: GroupBlocksDeps) {
-  const { runs, groupingAgent } = deps;
+  const { runs, blockGroupingAgent } = deps;
 
   return createStep({
     id: 'group-blocks',
@@ -164,7 +207,7 @@ export function createGroupBlocksStep(deps: GroupBlocksDeps) {
 
       // 数据流：整篇 block list 一次性交给 LLM；不合法直接终止。
       const rawGroups: RawGroup[] = await generateBlockGroups(
-        groupingAgent,
+        blockGroupingAgent,
         buildGroupingPrompt(blocks),
       );
 
@@ -180,10 +223,14 @@ export function createGroupBlocksStep(deps: GroupBlocksDeps) {
         startedAt:
           runs.get(runId)?.startedAt ?? new Date().toISOString(),
         finishedAt: new Date().toISOString(),
-        groups: groups.map((group, index) => ({
-          groupId: `g${index + 1}`,
+        groups: groups.map((group) => ({
+          groupId: group.groupId,
           title: group.title,
           blockIds: group.blocks.map((block) => block.nodeId),
+          category: group.category,
+          startOrdinal: group.startOrdinal,
+          endOrdinal: group.endOrdinal,
+          reason: group.reason,
         })),
       };
 

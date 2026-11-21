@@ -8,7 +8,12 @@ import type { RawGroup } from './schemas';
 
 /** 校验并排序后的一个分组。 */
 export interface GroupPlan {
+  groupId: string;
   title: string;
+  category: RawGroup['category'];
+  startOrdinal: number;
+  endOrdinal: number;
+  reason: string;
   blocks: SuperdocBlock[];
 }
 
@@ -41,8 +46,8 @@ function titleForBlocks(
 /**
  * 数据流：LLM 原始分组 + 原始块 → 严格校验后的 GroupPlan[]。
  *
- * 分组是硬步骤：未知 ID、重复 ID、空分组、遗漏块都会直接抛错，
- * 由上层终止 workflow 并把错误发送到聊天；这里不补齐、不丢弃、不去重。
+ * 分组是硬步骤：未知 ID、重复 ID、空分组、遗漏块、ordinal 不连续、
+ * 边界不匹配都会直接抛错；这里不补齐、不丢弃、不去重、不修正模型输出。
  */
 export function normalizeGroups(
   blocks: SuperdocBlock[],
@@ -52,18 +57,49 @@ export function normalizeGroups(
     throw new Error('LLM 未返回任何分组结果。');
   }
 
-  const known = new Map(blocks.map((block) => [block.nodeId, block]));
+  const orderedBlocks = [...blocks].sort((a, b) => a.ordinal - b.ordinal);
+  const known = new Map<string, SuperdocBlock>();
+  const byOrdinal = new Map<number, SuperdocBlock>();
+  for (const block of orderedBlocks) {
+    if (known.has(block.nodeId)) {
+      throw new Error(`输入包含重复的 block ID：${block.nodeId}`);
+    }
+    if (byOrdinal.has(block.ordinal)) {
+      throw new Error(`输入包含重复的 ordinal：${block.ordinal}`);
+    }
+    known.set(block.nodeId, block);
+    byOrdinal.set(block.ordinal, block);
+  }
+
+  for (let index = 1; index < orderedBlocks.length; index += 1) {
+    const previous = orderedBlocks[index - 1];
+    const current = orderedBlocks[index];
+    if (current.ordinal !== previous.ordinal + 1) {
+      throw new Error(
+        `输入 Block 的 ordinal 不连续：${previous.ordinal} 后为 ${current.ordinal}`,
+      );
+    }
+  }
+
+  const seenGroupIds = new Set<string>();
   const seen = new Set<string>();
   const collected: Array<{
-    title: string;
+    raw: RawGroup;
     blocks: SuperdocBlock[];
-    firstOrdinal: number;
   }> = [];
 
   for (const [index, raw] of rawGroups.entries()) {
+    if (seenGroupIds.has(raw.group_id)) {
+      throw new Error(`LLM 返回了重复的 group_id：${raw.group_id}`);
+    }
+    seenGroupIds.add(raw.group_id);
+
+    if (raw.start_ordinal > raw.end_ordinal) {
+      throw new Error(`LLM 分组 ordinal 边界无效：${raw.group_id}`);
+    }
     const groupBlocks: SuperdocBlock[] = [];
 
-    for (const blockId of raw.blockIds ?? []) {
+    for (const blockId of raw.node_ids) {
       const block = known.get(blockId);
       if (!block) {
         throw new Error(`LLM 返回了不存在的 block ID：${blockId}`);
@@ -77,20 +113,52 @@ export function normalizeGroups(
 
     if (groupBlocks.length === 0) {
       throw new Error(
-        `LLM 返回了空分组：${raw.title?.trim() || `第 ${index + 1} 组`}`,
+        `LLM 返回了空分组：${raw.group_name.trim() || `第 ${index + 1} 组`}`,
       );
     }
 
-    groupBlocks.sort((a, b) => a.ordinal - b.ordinal);
+    const expectedCount = raw.end_ordinal - raw.start_ordinal + 1;
+    if (groupBlocks.length !== expectedCount) {
+      throw new Error(
+        `LLM 分组区间与 node_ids 数量不一致：${raw.group_id}`,
+      );
+    }
+
+    for (const [offset, block] of groupBlocks.entries()) {
+      const expectedOrdinal = raw.start_ordinal + offset;
+      if (
+        block.ordinal !== expectedOrdinal ||
+        byOrdinal.get(expectedOrdinal)?.nodeId !== block.nodeId
+      ) {
+        throw new Error(
+          `LLM 分组不是连续切片：${raw.group_id}（期望 ordinal ${expectedOrdinal}）`,
+        );
+      }
+    }
+
     collected.push({
-      title: raw.title?.trim() || titleForBlocks(groupBlocks, collected.length),
+      raw,
       blocks: groupBlocks,
-      firstOrdinal: groupBlocks[0].ordinal,
     });
   }
 
-  const uncovered = blocks.filter((block) => !seen.has(block.nodeId));
-  if (uncovered.length > 0) {
+  collected.sort((a, b) => a.raw.start_ordinal - b.raw.start_ordinal);
+
+  let nextOrdinal = orderedBlocks[0]?.ordinal;
+  for (const group of collected) {
+    if (group.raw.start_ordinal !== nextOrdinal) {
+      throw new Error(
+        `LLM 分组未形成完整连续区间：期望 ordinal ${nextOrdinal}，实际为 ${group.raw.start_ordinal}`,
+      );
+    }
+    nextOrdinal = group.raw.end_ordinal + 1;
+  }
+
+  const uncovered = orderedBlocks.filter((block) => !seen.has(block.nodeId));
+  if (
+    uncovered.length > 0 ||
+    nextOrdinal !== (orderedBlocks.at(-1)?.ordinal ?? -1) + 1
+  ) {
     const preview = uncovered
       .slice(0, 5)
       .map((block) => block.nodeId)
@@ -101,10 +169,15 @@ export function normalizeGroups(
     );
   }
 
-  collected.sort((a, b) => a.firstOrdinal - b.firstOrdinal);
-
-  return collected.map((group) => ({
-    title: group.title,
+  return collected.map((group, index) => ({
+    groupId: group.raw.group_id,
+    title:
+      group.raw.group_name.trim() ||
+      titleForBlocks(group.blocks, index),
+    category: group.raw.category,
+    startOrdinal: group.raw.start_ordinal,
+    endOrdinal: group.raw.end_ordinal,
+    reason: group.raw.reason.trim(),
     blocks: group.blocks,
   }));
 }

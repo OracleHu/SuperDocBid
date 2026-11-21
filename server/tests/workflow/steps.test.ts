@@ -9,7 +9,12 @@ import type { GroupingResult } from '../../../shared/contracts';
 import type { RunEvent, RunRegistry } from '../../state';
 import type { SuperdocApi, SuperdocBlock } from '../../superdoc';
 import { createBidWorkflow } from '../../analysis';
-import type { ParseOutput, WorkflowInput } from '../../workflow/schemas';
+import {
+  GroupingOutputSchema,
+  type ParseOutput,
+  type RawGroup,
+  type WorkflowInput,
+} from '../../workflow/schemas';
 import {
   buildGroupingPrompt,
   createGroupBlocksStep,
@@ -50,6 +55,26 @@ function block(
     text,
     textPreview: text,
     isEmpty: text.trim() === '',
+    ...overrides,
+  };
+}
+
+function llmGroup(
+  groupId: string,
+  groupName: string,
+  startOrdinal: number,
+  endOrdinal: number,
+  nodeIds: string[],
+  overrides: Partial<RawGroup> = {},
+): RawGroup {
+  return {
+    group_id: groupId,
+    group_name: groupName,
+    category: 'COVER',
+    start_ordinal: startOrdinal,
+    end_ordinal: endOrdinal,
+    node_ids: nodeIds,
+    reason: '按连续 ordinal 和封面标题分组',
     ...overrides,
   };
 }
@@ -166,16 +191,18 @@ test('parse-document preserves raw fields and saves blocks.json', async () => {
 test('group-blocks writes groups.json and returns a GroupingResult', async () => {
   await withTempDir(async (dir) => {
     const prompts: string[] = [];
-    const groupingAgent = {
+    const blockGroupingAgent = {
       generate: async (prompt: string) => {
         prompts.push(prompt);
         return {
-          object: { groups: [{ title: '技术方案', blockIds: ['b0', 'b1'] }] },
+          object: {
+            groups: [llmGroup('g1', '技术方案', 0, 1, ['b0', 'b1'])],
+          },
         };
       },
     } as unknown as Agent;
     const { runs, events, finished } = createFakeRuns();
-    const step = createGroupBlocksStep({ runs, groupingAgent });
+    const step = createGroupBlocksStep({ runs, blockGroupingAgent });
 
     const output = (await step.execute!({
       inputData: parseOutputFor(dir),
@@ -186,7 +213,15 @@ test('group-blocks writes groups.json and returns a GroupingResult', async () =>
     assert.equal(output.originalName, 'sample.docx');
     assert.equal(output.groupsPath, path.join(dir, 'groups.json'));
     assert.deepEqual(output.groups, [
-      { groupId: 'g1', title: '技术方案', blockIds: ['b0', 'b1'] },
+      {
+        groupId: 'g1',
+        title: '技术方案',
+        blockIds: ['b0', 'b1'],
+        category: 'COVER',
+        startOrdinal: 0,
+        endOrdinal: 1,
+        reason: '按连续 ordinal 和封面标题分组',
+      },
     ]);
     assert.equal(prompts.length, 1, 'whole document must be sent in one LLM call');
     assert.match(prompts[0], /"nodeId":"b0"/);
@@ -208,14 +243,14 @@ test('group-blocks writes groups.json and returns a GroupingResult', async () =>
 test('group-blocks rejects when the LLM fails twice', async () => {
   await withTempDir(async (dir) => {
     let calls = 0;
-    const groupingAgent = {
+    const blockGroupingAgent = {
       generate: async () => {
         calls += 1;
         throw new Error('LLM down');
       },
     } as unknown as Agent;
     const { runs } = createFakeRuns();
-    const step = createGroupBlocksStep({ runs, groupingAgent });
+    const step = createGroupBlocksStep({ runs, blockGroupingAgent });
 
     await assert.rejects(
       () => step.execute!({ inputData: parseOutputFor(dir) } as never),
@@ -228,16 +263,18 @@ test('group-blocks rejects when the LLM fails twice', async () => {
 test('group-blocks rejects when the LLM omits blocks', async () => {
   await withTempDir(async (dir) => {
     let calls = 0;
-    const groupingAgent = {
+    const blockGroupingAgent = {
       generate: async () => {
         calls += 1;
         return {
-          object: { groups: [{ title: '只给第一块', blockIds: ['b0'] }] },
+          object: {
+            groups: [llmGroup('g1', '只给第一块', 0, 0, ['b0'])],
+          },
         };
       },
     } as unknown as Agent;
     const { runs } = createFakeRuns();
-    const step = createGroupBlocksStep({ runs, groupingAgent });
+    const step = createGroupBlocksStep({ runs, blockGroupingAgent });
 
     await assert.rejects(
       () => step.execute!({ inputData: parseOutputFor(dir) } as never),
@@ -302,6 +339,32 @@ test('grouping system prompt defines the hard rules', () => {
   assert.match(GROUPING_SYSTEM_PROMPT, /nodeId/);
   assert.match(GROUPING_SYSTEM_PROMPT, /分组/);
   assert.match(GROUPING_SYSTEM_PROMPT, /不得遗漏/);
+  assert.match(GROUPING_SYSTEM_PROMPT, /category/);
+  assert.match(GROUPING_SYSTEM_PROMPT, /start_ordinal/);
+});
+
+test('分组 schema 使用评分项证据表分类', () => {
+  const group = {
+    group_id: 'g1',
+    group_name: '评分项及证据页码表',
+    category: 'SCORING_EVIDENCE_TABLE',
+    start_ordinal: 0,
+    end_ordinal: 0,
+    node_ids: ['b0'],
+    reason: '评分项与证据页码对应关系',
+  };
+
+  assert.equal(
+    GroupingOutputSchema.parse({ groups: [group] }).groups[0].category,
+    'SCORING_EVIDENCE_TABLE',
+  );
+  assert.throws(
+    () =>
+      GroupingOutputSchema.parse({
+        groups: [{ ...group, category: 'REVIEW_INDEX' }],
+      }),
+    /Invalid enum value/,
+  );
 });
 
 test('the composed workflow runs parse → group and returns a GroupingResult', async () => {
@@ -333,13 +396,19 @@ test('the composed workflow runs parse → group and returns a GroupingResult', 
         revision: '0',
       }),
     } as unknown as SuperdocApi;
-    const groupingAgent = {
+    const blockGroupingAgent = {
       generate: async () => ({
-        object: { groups: [{ title: '技术方案', blockIds: ['b0', 'b1'] }] },
+        object: {
+          groups: [llmGroup('g1', '技术方案', 0, 1, ['b0', 'b1'])],
+        },
       }),
     } as unknown as Agent;
 
-    const workflow = createBidWorkflow({ runs, superdocApi, groupingAgent });
+    const workflow = createBidWorkflow({
+      runs,
+      superdocApi,
+      blockGroupingAgent,
+    });
     const run = await workflow.createRun();
     const output = await run.start({ inputData: workflowInputFor(dir) });
 
@@ -390,13 +459,19 @@ test('the composed workflow fails when grouping is invalid', async () => {
         revision: '0',
       }),
     } as unknown as SuperdocApi;
-    const groupingAgent = {
+    const blockGroupingAgent = {
       generate: async () => ({
-        object: { groups: [{ title: '只给第一块', blockIds: ['b0'] }] },
+        object: {
+          groups: [llmGroup('g1', '只给第一块', 0, 0, ['b0'])],
+        },
       }),
     } as unknown as Agent;
 
-    const workflow = createBidWorkflow({ runs, superdocApi, groupingAgent });
+    const workflow = createBidWorkflow({
+      runs,
+      superdocApi,
+      blockGroupingAgent,
+    });
     const run = await workflow.createRun();
     const output = await run.start({ inputData: workflowInputFor(dir) });
 

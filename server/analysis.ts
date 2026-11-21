@@ -39,15 +39,15 @@ export function modelForProvider(config: AppConfig, provider: LlmProvider) {
 }
 
 export interface MastraWorkflowAgents {
-  groupingAgent: Agent;
+  blockGroupingAgent: Agent;
 }
 
 /** 组装分组的 Agent；模型由 GROUP_PROVIDER 决定。 */
 export function createMastraAgents(config: AppConfig): MastraWorkflowAgents {
   return {
-    groupingAgent: new Agent({
-      id: 'grouping-agent',
-      name: 'Bid Grouping Agent',
+    blockGroupingAgent: new Agent({
+      id: 'block-grouping-agent',
+      name: 'Block Grouping Agent',
       instructions: GROUPING_SYSTEM_PROMPT,
       model: modelForProvider(config, config.groupProvider),
     }),
@@ -68,7 +68,7 @@ export function createBidRuntime(options: CreateBidRuntimeOptions) {
   const bidAnalysisWorkflow = createBidWorkflow({
     runs,
     superdocApi,
-    groupingAgent: agents.groupingAgent,
+    blockGroupingAgent: agents.blockGroupingAgent,
   });
 
   return { bidAnalysisWorkflow };
@@ -116,7 +116,7 @@ export function createWorkflowStarter(workflow: BidAnalysisWorkflow) {
 export interface BidWorkflowDeps {
   runs: RunRegistry;
   superdocApi: SuperdocApi;
-  groupingAgent: Agent;
+  blockGroupingAgent: Agent;
 }
 
 /**
@@ -131,7 +131,7 @@ export function createBidWorkflow(deps: BidWorkflowDeps) {
   });
   const groupStep = createGroupBlocksStep({
     runs: deps.runs,
-    groupingAgent: deps.groupingAgent,
+    blockGroupingAgent: deps.blockGroupingAgent,
   });
 
   return createWorkflow({
