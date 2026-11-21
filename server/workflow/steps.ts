@@ -45,7 +45,7 @@ export const GROUPING_SYSTEM_PROMPT = `角色定义
 - COMMERCIAL_RESPONSE：商务要求点对点应答表、商务响应偏离表、资格性和符合性审查条目响应说明
 - TECHNICAL_RESPONSE：技术要求点对点应答表、技术响应偏离表
 - TECHNICAL_SCHEME：技术方案、项目实施/交付/售后/质保/培训/服务方案
-- PERFORMANCE_AND_APPENDIX：投标人相关业绩、合同、验收材料、商务/技术评审相关附件及其他补充证明材料
+- SUPPLEMENTARY_BID_MATERIALS：投标人相关业绩证明、合同及验收材料、补充证明、进度计划、售后服务、质量保证期承诺及其他补充标书材料；“附件”只是文档结构，不是独立业务类型
 - OTHER：无法可靠归入上述类型的内容；仅在确实无法判断时使用，并在 reason 中说明原因
 
 三、连续分组与边界切分原则
@@ -71,7 +71,7 @@ export const GROUPING_SYSTEM_PROMPT = `角色定义
 1. 不得修改、改写或捏造 Block 文本与 nodeId / ordinal。
 2. 不得遗漏任何 Block 或产生跨组重叠、跳号。
 3. 不得仅凭 styleId、isEmpty 或 nodeType 盲目判断业务类型。
-4. 不得把所有表格归类为 PRICE，也不得把所有附件归类为 APPENDIX。
+4. 不得把所有表格归类为 PRICE，也不得仅因标题出现“附件”就机械归类；必须根据材料实际内容判断。
 5. 不得将不同业务文件或同类中多份独立文件强行合并为一个 Group。
 6. 不得因为某个 Block 为空或包含固定说明就直接丢弃。
 7. 输出中的 node_ids 必须来自输入，且必须与 start_ordinal / end_ordinal 完全一致。`;
