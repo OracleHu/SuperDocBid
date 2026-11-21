@@ -61,13 +61,14 @@ parse-document -> group-blocks -> groups.json
 ### 3.2 特殊分类
 
 - DOCUMENT_INDEX：默认不调用填充 Agent。目录更新需要独立的目录生成能力，暂不纳入本期自动填充。
-- PERFORMANCE_AND_APPENDIX：需要根据 Group 内容二次路由。
+- SUPPLEMENTARY_BID_MATERIALS：补充标书材料，需要根据 Group 内容二次路由。
   - 以表格、表头、数据行为主：structuredTableAgent。
-  - 以评审说明、业绩说明、证明材料说明正文为主：narrativeResponseAgent。
+  - 以业绩证明、补充证明、进度计划、售后服务、质量保证期承诺等正文为主：narrativeResponseAgent。
   - 无法判断时进入 manual_review，不自动写入。
+- “附件”只表示文档结构，不独立构成业务分类；主技术方案内部的售后、进度、质保章节仍归 TECHNICAL_SCHEME。
 - OTHER：进入 manual_review，不自动调用填充 Agent。
 
-由于当前不使用 sub，PERFORMANCE_AND_APPENDIX 的二次路由必须由服务端根据 Block 结构、nodeType、文本特征和表格上下文判断，不能依赖 LLM 自由决定。
+由于当前不使用 sub，SUPPLEMENTARY_BID_MATERIALS 的二次路由必须由服务端根据 Block 结构、nodeType、文本特征和表格上下文判断，不能依赖 LLM 自由决定。
 
 ## 4. 统一 FillPlan
 
@@ -197,7 +198,7 @@ type FillOperation =
 - PRICE
 - PRODUCT_LIST
 - SCORING_EVIDENCE_TABLE
-- PERFORMANCE_AND_APPENDIX 中的业绩表、合同清单和验收清单。
+- SUPPLEMENTARY_BID_MATERIALS 中的业绩表、合同清单和验收清单。
 
 ### 6.2 输入
 
@@ -258,7 +259,7 @@ type FillOperation =
 - COMMERCIAL_RESPONSE
 - TECHNICAL_RESPONSE
 - TECHNICAL_SCHEME
-- PERFORMANCE_AND_APPENDIX 中的评审说明正文。
+- SUPPLEMENTARY_BID_MATERIALS 中的业绩证明、补充证明、进度计划、售后服务和质量保证期承诺正文。
 
 ### 7.2 输入
 
@@ -348,7 +349,7 @@ type FillOperation =
 - PRICE、PRODUCT_LIST、SCORING_EVIDENCE_TABLE 只能由 structuredTableAgent 生成。
 - COMMERCIAL_RESPONSE、TECHNICAL_RESPONSE、TECHNICAL_SCHEME 只能由 narrativeResponseAgent 生成。
 - DOCUMENT_INDEX 和 OTHER 不允许自动执行。
-- PERFORMANCE_AND_APPENDIX 必须记录二次路由原因。
+- SUPPLEMENTARY_BID_MATERIALS 必须记录二次路由原因。
 
 ### 8.6 表格和数值校验
 
@@ -449,7 +450,7 @@ parse-document
 
 ### 10.2 route-groups
 
-使用确定性代码完成路由。只有 PERFORMANCE_AND_APPENDIX 需要内容判断；判断不明确时返回 manual_review。
+使用确定性代码完成路由。只有 SUPPLEMENTARY_BID_MATERIALS 需要内容判断；判断不明确时返回 manual_review。
 
 路由结果需要保存：
 
@@ -564,7 +565,7 @@ data/documents/{documentId}/
 - 每个固定 category 路由到正确 Agent。
 - DOCUMENT_INDEX 进入跳过/人工处理。
 - OTHER 不自动执行。
-- PERFORMANCE_AND_APPENDIX 的表格和正文分别路由。
+- SUPPLEMENTARY_BID_MATERIALS 的表格和正文分别路由。
 - 混合且无法判断的 Group 进入人工确认。
 
 ### 14.3 通用校验测试
@@ -661,7 +662,7 @@ npm run spike:superdoc:scenarios -- phase0-input.docx phase0-output.docx
 
 - 创建三个 Agent。
 - 完成分类路由。
-- 完成 PERFORMANCE_AND_APPENDIX 二次路由。
+- 完成 SUPPLEMENTARY_BID_MATERIALS 二次路由。
 - 为每个 Agent 写系统提示词和 structured output schema。
 - 接入温度和模型配置。
 
@@ -700,7 +701,7 @@ npm run spike:superdoc:scenarios -- phase0-input.docx phase0-output.docx
 4. 性能风险：每个 Group 调用 Agent 会增加耗时和 token，需要设置并发上限和 Group 文本上限。
 5. 知识库证据风险：RAG 无结果时不能自动生成满足性承诺。
 6. 同一文档并发写入风险：所有实际 DOCX 修改必须串行。
-7. 分类边界风险：PERFORMANCE_AND_APPENDIX 和 OTHER 不应强行自动处理。
+7. 分类边界风险：SUPPLEMENTARY_BID_MATERIALS 和 OTHER 不应强行自动处理。
 
 ## 17. 第一阶段建议范围
 
@@ -717,4 +718,4 @@ npm run spike:superdoc:scenarios -- phase0-input.docx phase0-output.docx
 - 自动更新文档目录。
 - 法律声明正文改写。
 - 无证据的技术参数承诺。
-- OTHER 和无法判定的 PERFORMANCE_AND_APPENDIX。
+- OTHER 和无法判定的 SUPPLEMENTARY_BID_MATERIALS。

@@ -15,7 +15,7 @@ export const GroupCategorySchema = z.enum([
   'COMMERCIAL_RESPONSE',
   'TECHNICAL_RESPONSE',
   'TECHNICAL_SCHEME',
-  'PERFORMANCE_AND_APPENDIX',
+  'SUPPLEMENTARY_BID_MATERIALS',
   'OTHER',
 ]);
 export type GroupCategory = z.infer<typeof GroupCategorySchema>;

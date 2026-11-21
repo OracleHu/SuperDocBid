@@ -367,6 +367,30 @@ test('分组 schema 使用评分项证据表分类', () => {
   );
 });
 
+test('分组 schema 使用补充标书材料分类', () => {
+  const group = {
+    group_id: 'g1',
+    group_name: '商务评审相关附件2 售后服务方案',
+    category: 'SUPPLEMENTARY_BID_MATERIALS',
+    start_ordinal: 0,
+    end_ordinal: 0,
+    node_ids: ['b0'],
+    reason: '独立售后服务补充承诺材料',
+  };
+
+  assert.equal(
+    GroupingOutputSchema.parse({ groups: [group] }).groups[0].category,
+    'SUPPLEMENTARY_BID_MATERIALS',
+  );
+  assert.throws(
+    () =>
+      GroupingOutputSchema.parse({
+        groups: [{ ...group, category: 'PERFORMANCE_AND_APPENDIX' }],
+      }),
+    /Invalid enum value/,
+  );
+});
+
 test('the composed workflow runs parse → group and returns a GroupingResult', async () => {
   await withTempDir(async (dir) => {
     const { runs, finished } = createFakeRuns();
