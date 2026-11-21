@@ -38,8 +38,8 @@ test('modelForProvider selects the vLLM model', () => {
 test('createMastraAgents builds the grouping agent', async () => {
   const agents = createMastraAgents(deepseekConfig);
 
-  assert.equal(agents.groupingAgent.id, 'grouping-agent');
-  assert.match(String(await agents.groupingAgent.getInstructions()), /分组/);
+  assert.equal(agents.blockGroupingAgent.id, 'block-grouping-agent');
+  assert.match(String(await agents.blockGroupingAgent.getInstructions()), /分组/);
 });
 
 test('createWorkflowStarter turns a failed result object into an Error', async () => {

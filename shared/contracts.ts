@@ -1,10 +1,34 @@
 import { z } from 'zod';
 
+/** 商务标书分组的业务分类。 */
+export const GroupCategorySchema = z.enum([
+  'COVER',
+  'DOCUMENT_INDEX',
+  'SCORING_EVIDENCE_TABLE',
+  'BID_LETTER',
+  'LEGAL_AUTHORIZATION',
+  'COMPANY_PROFILE',
+  'QUALIFICATION',
+  'DECLARATION',
+  'PRICE',
+  'PRODUCT_LIST',
+  'COMMERCIAL_RESPONSE',
+  'TECHNICAL_RESPONSE',
+  'TECHNICAL_SCHEME',
+  'PERFORMANCE_AND_APPENDIX',
+  'OTHER',
+]);
+export type GroupCategory = z.infer<typeof GroupCategorySchema>;
+
 /** 一个校验后的分组：标题 + 指向原始 block 的 nodeId。 */
 export const GroupSchema = z.object({
   groupId: z.string().min(1),
   title: z.string().min(1),
   blockIds: z.array(z.string()).min(1),
+  category: GroupCategorySchema.optional(),
+  startOrdinal: z.number().int().optional(),
+  endOrdinal: z.number().int().optional(),
+  reason: z.string().min(1).optional(),
 });
 export type Group = z.infer<typeof GroupSchema>;
 

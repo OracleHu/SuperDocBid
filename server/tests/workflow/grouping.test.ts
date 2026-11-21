@@ -28,11 +28,30 @@ function heading(index: number, text: string, level = 1): SuperdocBlock {
   });
 }
 
+function rawGroup(
+  groupId: string,
+  startOrdinal: number,
+  endOrdinal: number,
+  nodeIds: string[],
+  overrides: Partial<RawGroup> = {},
+): RawGroup {
+  return {
+    group_id: groupId,
+    group_name: '组',
+    category: 'COVER',
+    start_ordinal: startOrdinal,
+    end_ordinal: endOrdinal,
+    node_ids: nodeIds,
+    reason: '按文档连续区间分组',
+    ...overrides,
+  };
+}
+
 test('normalizeGroups sorts groups by document order', () => {
   const blocks = [block(0, 'a'), block(1, 'b'), block(2, 'c'), block(3, 'd')];
   const raw: RawGroup[] = [
-    { title: '第二组', blockIds: ['b2', 'b3'] },
-    { title: '第一组', blockIds: ['b0', 'b1'] },
+    rawGroup('g2', 2, 3, ['b2', 'b3'], { group_name: '第二组' }),
+    rawGroup('g1', 0, 1, ['b0', 'b1'], { group_name: '第一组' }),
   ];
 
   const groups = normalizeGroups(blocks, raw);
@@ -48,35 +67,32 @@ test('normalizeGroups sorts groups by document order', () => {
     ],
   );
 });
-
 test('normalizeGroups rejects unknown block ids', () => {
   const blocks = [block(0, 'a')];
 
   assert.throws(
-    () => normalizeGroups(blocks, [{ title: '组', blockIds: ['missing'] }]),
+    () => normalizeGroups(blocks, [rawGroup('g1', 0, 0, ['missing'])]),
     /不存在的 block ID：missing/,
   );
 });
-
 test('normalizeGroups rejects duplicate block ids', () => {
   const blocks = [block(0, 'a'), block(1, 'b')];
 
   assert.throws(
     () =>
       normalizeGroups(blocks, [
-        { title: '组', blockIds: ['b0', 'b0', 'b1'] },
+        rawGroup('g1', 0, 1, ['b0', 'b0', 'b1']),
       ]),
     /重复引用了 block ID：b0/,
   );
 });
-
 test('normalizeGroups rejects uncovered blocks', () => {
   const blocks = [block(0, 'a'), block(1, 'b'), block(2, 'c')];
 
   assert.throws(
     () =>
       normalizeGroups(blocks, [
-        { title: '第一组', blockIds: ['b0'] },
+        rawGroup('g1', 0, 0, ['b0'], { group_name: '第一组' }),
       ]),
     /未覆盖全部块：2 个块未分组/,
   );
@@ -86,7 +102,7 @@ test('normalizeGroups rejects empty groups', () => {
   const blocks = [block(0, 'a')];
 
   assert.throws(
-    () => normalizeGroups(blocks, [{ title: '空组', blockIds: [] }]),
+    () => normalizeGroups(blocks, [rawGroup('g1', 0, 0, [], { group_name: '空组' })]),
     /空分组：空组/,
   );
 });
@@ -94,7 +110,10 @@ test('normalizeGroups rejects empty groups', () => {
 test('normalizeGroups falls back to heading text for an empty title', () => {
   const blocks = [heading(0, '技术方案'), block(1, '内容')];
 
-  const groups = normalizeGroups(blocks, [{ title: '   ', blockIds: ['b0', 'b1'] }]);
+  const groups = normalizeGroups(
+    blocks,
+    [rawGroup('g1', 0, 1, ['b0', 'b1'], { group_name: '   ' })],
+  );
 
   assert.equal(groups[0].title, '技术方案');
 });
@@ -112,3 +131,30 @@ test('normalizeGroups rejects when the LLM returns no groups', () => {
     /未返回任何分组结果/,
   );
 });
+
+test('normalizeGroups rejects non-contiguous block slices', () => {
+  const blocks = [block(0, 'a'), block(1, 'b'), block(2, 'c')];
+
+  assert.throws(
+    () =>
+      normalizeGroups(
+        blocks,
+        [rawGroup('g1', 0, 1, ['b0', 'b2'], { group_name: '跳号组' })],
+      ),
+    /不是连续切片/,
+  );
+});
+
+test('normalizeGroups rejects inconsistent ordinal boundaries', () => {
+  const blocks = [block(0, 'a'), block(1, 'b')];
+
+  assert.throws(
+    () =>
+      normalizeGroups(
+        blocks,
+        [rawGroup('g1', 0, 0, ['b0', 'b1'], { group_name: '边界错误组' })],
+      ),
+    /区间与 node_ids 数量不一致/,
+  );
+});
+
