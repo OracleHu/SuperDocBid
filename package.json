@@ -11,6 +11,9 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "spike:superdoc": "tsx scripts/spike-superdoc.ts",
+    "spike:superdoc:write": "tsx scripts/spike-superdoc-write.ts",
+    "fixture:superdoc:phase0": "tsx scripts/make-phase0-scenario-fixture.ts",
+    "spike:superdoc:scenarios": "tsx scripts/spike-superdoc-scenarios.ts",
     "spike:mastra": "tsx --env-file=.env scripts/spike-mastra.ts",
     "spike:agui": "tsx scripts/spike-agui.ts",
     "parse:blocks": "tsx scripts/parse-blocks.ts"
