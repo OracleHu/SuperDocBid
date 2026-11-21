@@ -621,7 +621,32 @@ data/documents/{documentId}/
 - 产出最小 DOCX 样例和执行器接口。
 - 如果 SDK 无法满足表格改单元格要求，评估 OOXML fallback，但不能让 Agent 直接生成 OOXML。
 
-验收：可以对测试 DOCX 完成一次文本替换、一次表格单元格写入，并重新读取验证。
+验收：可以对测试 DOCX 完成文本替换、段落插入、表格增行和单元格写入，并重新读取验证。
+
+当前实现：
+
+- `server/superdoc.ts` 按 Document API 的查询 → target → mutation → receipt 模型提供文本替换、段落插入、表格增行、单元格写入和独立输出保存。
+- 文本替换使用唯一文本命中的 range；段落插入使用唯一锚点 block；表格增行后重新查询新行的 cell nodeId，再逐格写入。
+- 所有 Phase 0 写入数据使用 `#FFFF00` 黄色底色；输出保存后重新打开并核对文本内容。
+- `scripts/spike-superdoc-write.ts` 提供基础手工验收命令；`scripts/spike-superdoc-scenarios.ts` 提供三类业务场景的完整验收命令。
+- `scripts/spike-superdoc-scenarios.ts` 覆盖项目名称、投标人名称、技术方案段落和三列表格增行的完整场景；`scripts/make-phase0-scenario-fixture.ts` 用 SDK 生成测试 DOCX。
+
+Phase 0 验收状态：已完成（2026-11-21）。
+
+- 已对测试 DOCX 完成投标人名称替换、项目名称替换、技术方案段落插入和三列表格增行。
+- 技术方案实际写入 668 字，满足不少于 300 字的要求。
+- 所有新增数据均使用黄色背景；输出 XML 检测到文本范围 3 处、表格单元格 3 处正确黄色填充，未出现错误的前景色写法。
+- 输出文件重新打开后已验证全部写入文本；`npm test` 通过 67 个测试，`npm run typecheck` 通过。
+- 用户已人工打开并核对 `phase0-output-300.docx`，验收通过。
+- Phase 1 尚未开始，后续需在本阶段验收通过的基础上再启动。
+
+手工核对命令：
+
+~~~powershell
+npm run spike:superdoc:write -- input.docx output.docx 旧文本 新文本 单元格文本
+npm run fixture:superdoc:phase0 -- phase0-input.docx
+npm run spike:superdoc:scenarios -- phase0-input.docx phase0-output.docx
+~~~
 
 ### Phase 1：FillPlan 契约和校验器
 
