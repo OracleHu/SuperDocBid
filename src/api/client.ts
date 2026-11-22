@@ -1,3 +1,9 @@
+/**
+ * 文件：client.ts
+ * 职责：封装前端调用后端文档上传和运行结果查询的 HTTP API。
+ * 数据流：ChatPane.vue 的 File + threadId → POST /api/documents → UploadedDocumentInfo；
+ * workflow 完成后，GET /api/runs/{runId} → RunRecordResponse。
+ */
 import type {
   GroupingResult,
   UploadedDocumentInfo,
@@ -23,7 +29,10 @@ async function readError(response: Response): Promise<string> {
   return `请求失败（HTTP ${response.status}）`;
 }
 
-/** 数据流：本地 File + threadId → multipart 上传 → 后端文档注册表。 */
+/**
+ * 上传分析用 DOCX。
+ * 返回的 documentId 只是上传确认；真正的解析和分组由 ChatPane.vue 随后触发 AG-UI run。
+ */
 export async function uploadDocument(
   file: File,
   threadId: string,

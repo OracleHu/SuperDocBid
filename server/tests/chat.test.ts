@@ -187,7 +187,7 @@ test('CopilotKit runtime exposes the workflow agent over AG-UI', async () => {
     assert.equal(run.headers.get('content-type'), 'text/event-stream');
     assert.match(stream, /"type":"RUN_STARTED"/);
     assert.match(stream, /正在解析文档/);
-    assert.match(stream, /分组完成/);
+    assert.match(stream, /分析完成/);
     assert.match(stream, /"type":"RUN_FINISHED"/);
     assert.equal(fakes.failed.length, 0);
   } finally {
@@ -255,7 +255,7 @@ test('streams workflow status and a final summary into the chat', async () => {
   assert.match(text, /开始分析「sample\.docx」/);
   assert.match(text, /正在解析文档/);
   assert.match(text, /分组完成：2 组/);
-  assert.match(text, /### 分组完成/);
+  assert.match(text, /### 分析完成/);
   assert.match(text, /共 2 组/);
   assert.match(text, /groups\.json/);
   assert.match(text, /analysis-1/);

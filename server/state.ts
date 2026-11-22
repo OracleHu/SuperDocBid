@@ -1,7 +1,8 @@
 /**
  * 文件：state.ts
- * 职责：文档与运行状态的内存注册表，以及运行结果的原子 JSON 持久化。
- * 数据流：上传绑定 thread → 文档；workflow 事件 → 订阅者；最终结果 → data/runs/{id}.json。
+ * 职责：管理上传文档与 workflow 运行状态，并以原子方式持久化最终运行结果。
+ * 数据流：http.ts 上传 → DocumentRegistry；chat.ts 创建 RunRecord
+ * → workflow 步骤 emit 事件 → 前端订阅者；workflow 完成/失败 → data/runs/{runId}.json。
  */
 import { randomUUID } from 'node:crypto';
 import {
@@ -33,7 +34,10 @@ export class DocumentRegistry {
   private readonly byId = new Map<string, StoredDocument>();
   private readonly byThread = new Map<string, string>();
 
-  /** 绑定一个新上传文档，并覆盖该 thread 的旧绑定。 */
+  /**
+   * 绑定一个新上传文档，并覆盖该 thread 的旧绑定。
+   * 后续 chat.ts 只拿 threadId 查询，不需要在聊天请求中重新传文件路径。
+   */
   bind(stored: BindDocumentInput): StoredDocument {
     this.byId.set(stored.documentId, stored);
     this.byThread.set(stored.threadId, stored.documentId);
@@ -104,7 +108,10 @@ export class RunRegistry {
     this.now = options.now ?? (() => new Date());
   }
 
-  /** 创建一个 running 状态的运行记录。 */
+  /**
+   * 创建一个 running 状态的运行记录。
+   * runId 是本次解析/分组的主键，workflow 每个步骤事件和最终 groups.json 结果都关联它。
+   */
   create(input: CreateRunInput): RunRecord {
     const record: RunRecord = {
       runId: randomUUID(),
@@ -124,7 +131,11 @@ export class RunRegistry {
     return this.runs.get(runId);
   }
 
-  /** 写入一条运行事件并通知订阅者。 */
+  /**
+   * 写入一条运行事件并通知订阅者。
+   * step1-document-parse.ts 和 step2-group-generation.ts 调用本方法；
+   * chat.ts 的订阅者将事件转换为 AG-UI 聊天文本。
+   */
   emit(runId: string, event: Omit<RunEvent, 'at'>): void {
     const record = this.requireRun(runId);
     if (record.status !== 'running') {
@@ -164,7 +175,10 @@ export class RunRegistry {
     };
   }
 
-  /** 标记运行完成并原子落盘。 */
+  /**
+   * 标记运行完成并原子落盘。
+   * result 已包含 groups.json 路径和分组摘要；这里额外保存 data/runs/{runId}.json，供查询接口读取。
+   */
   async finish(runId: string, result: GroupingResult): Promise<void> {
     const record = this.requireRun(runId);
     if (record.status !== 'running') {

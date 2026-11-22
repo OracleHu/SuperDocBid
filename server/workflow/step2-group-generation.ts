@@ -1,7 +1,12 @@
 /**
- * 文件：steps.ts
- * 职责：标书分析的两个 workflow 步骤（解析、分组）与分组提示词。
- * 数据流：DOCX → blocks.json → LLM 分组 → groups.json。
+ * 文件：step2-group-generation.ts
+ * 职责：执行 workflow 第二步：调用分组 Agent，并将合法分组结果写入 groups.json。
+ * 数据流：ParseOutput.blocks → RawGroup（LLM 输出）→ GroupPlan（校验映射）→ groups.json → RunRegistry。
+ * Agent 位置：Agent 实例由同目录 agents.ts 创建；本文件通过依赖注入调用，不在步骤中隐藏创建逻辑。
+ * 文件边界：本文件负责第二步和分组提示词；step1-document-parse.ts 负责第一步解析，
+ * llm-group-validator.ts 负责纯校验/映射，
+ * buildGroupingPrompt 和 GROUPING_SYSTEM_PROMPT 只描述分组输入/输出，
+ * Agent 实例本身仍只在 agents.ts 中创建。
  */
 import path from 'node:path';
 import type { Agent } from '@mastra/core/agent';
@@ -9,14 +14,12 @@ import { createStep } from '@mastra/core/workflows';
 import type { GroupingResult } from '../../shared/contracts';
 import type { RunRegistry } from '../state';
 import { writeJsonAtomic } from '../state';
-import type { SuperdocApi, SuperdocBlock } from '../superdoc';
-import { normalizeGroups } from './grouping';
+import type { SuperdocBlock } from '../superdoc';
+import { validateAndMapLlmGroups } from './llm-group-validator';
 import {
   GroupingOutputSchema,
   ParseOutputSchema,
-  WorkflowInputSchema,
   WorkflowOutputSchema,
-  type ParseOutput,
   type RawGroup,
 } from './schemas';
 
@@ -86,7 +89,8 @@ export function buildGroupingPrompt(blocks: SuperdocBlock[]): string {
     numberingMarker: block.numbering?.marker,
     styleId: block.styleId,
     isEmpty: block.isEmpty,
-    text: block.text ?? block.textPreview ?? '',
+    // Step1 已将 text 作为唯一正文来源；这里不再回退到重复的 textPreview。
+    text: block.text ?? '',
   }));
 
   return [
@@ -98,72 +102,19 @@ export function buildGroupingPrompt(blocks: SuperdocBlock[]): string {
 }
 
 /* ------------------------------------------------------------------ */
-/* parse-document                                                      */
+/* 步骤二：group-blocks-with-block-grouping-agent                      */
 /* ------------------------------------------------------------------ */
-
-/** parse-document 步骤的依赖。 */
-export interface ParseDocumentDeps {
-  runs: RunRegistry;
-  superdocApi: SuperdocApi;
-}
 
 /**
- * 数据流：DOCX 路径 → SuperDoc `blocks.list({ includeText: true })`
- * → SDK 原始 block 数组。
- *
- * 这里原样透传：不改 ordinal、不重命名 numbering.marker、不 trim、
- * 不过滤空块，保证后续分组看到的就是 SDK 返回的数据。
+ * 步骤二依赖：blockGroupingAgent 由 server/workflow/agents.ts 创建；
+ * 本步骤只负责组装输入、调用 Agent、整理输出；分组合法性由 llm-group-validator.ts 负责。
  */
-export function createParseDocumentStep(deps: ParseDocumentDeps) {
-  const { runs, superdocApi } = deps;
-
-  return createStep({
-    id: 'parse-document',
-    description: '使用 SuperDoc SDK 解析 DOCX 顶层块',
-    inputSchema: WorkflowInputSchema,
-    outputSchema: ParseOutputSchema,
-    execute: async ({ inputData }) => {
-      const { runId, documentId, documentPath, originalName } = inputData;
-      runs.emit(runId, {
-        type: 'step_started',
-        message: '正在解析文档…',
-      });
-
-      // 数据流：文件 → SDK 原始 block JSON，直接进入 workflow。
-      const result = await superdocApi.readBlocks(documentPath, {
-        includeText: true,
-      });
-      const blocks = result.blocks;
-
-      if (blocks.length === 0) {
-        throw new Error('文档中没有可分析的文本块。');
-      }
-
-      // 数据流：SDK 原始解析结果 → data/documents/{documentId}/blocks.json。
-      const blocksPath = path.join(path.dirname(documentPath), 'blocks.json');
-      await writeJsonAtomic(blocksPath, result);
-
-      runs.emit(runId, {
-        type: 'step_completed',
-        message: `解析完成：${blocks.length} 个块（blocks.json 已保存）`,
-      });
-
-      return { runId, documentId, documentPath, originalName, blocks };
-    },
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* group-blocks                                                        */
-/* ------------------------------------------------------------------ */
-
-/** group-blocks 步骤的依赖。 */
 export interface GroupBlocksDeps {
   runs: RunRegistry;
   blockGroupingAgent: Agent;
 }
 
-/** 向分组 LLM 请求原始 block 分组；失败重试一次，仍失败则抛错。 */
+/** 向分组 LLM 请求原始分组结果；失败重试一次，仍失败则抛错。 */
 async function generateBlockGroups(
   agent: Agent,
   prompt: string,
@@ -189,15 +140,18 @@ async function generateBlockGroups(
 }
 
 /**
- * 数据流：SDK 原始 SuperdocBlock[] → 整篇一次 LLM 分组 → 严格校验
- * → groups.json → GroupingResult。
+ * 输入：上一步 ParseOutput.blocks。
+ * 输出：WorkflowOutput/GroupingResult，并写入同一文档目录的 groups.json。
+ * 数据流：SuperdocBlock[] → buildGroupingPrompt → blockGroupingAgent
+ * → RawGroup[] → llm-group-validator.ts → GroupPlan[] → groups.json。
  */
 export function createGroupBlocksStep(deps: GroupBlocksDeps) {
   const { runs, blockGroupingAgent } = deps;
 
   return createStep({
-    id: 'group-blocks',
-    description: '让 LLM 按章节/语义对文档块分组并落盘',
+    id: 'group-blocks-with-block-grouping-agent',
+    description:
+      '步骤实现：server/workflow/step2-group-generation.ts；调用 Agent：server/workflow/agents.ts#createWorkflowAgents；校验映射：server/workflow/llm-group-validator.ts；输出：groups.json',
     inputSchema: ParseOutputSchema,
     outputSchema: WorkflowOutputSchema,
     execute: async ({ inputData }) => {
@@ -205,14 +159,16 @@ export function createGroupBlocksStep(deps: GroupBlocksDeps) {
       const blocks = inputData.blocks as SuperdocBlock[];
       runs.emit(runId, { type: 'step_started', message: '正在分组…' });
 
-      // 数据流：整篇 block list 一次性交给 LLM；不合法直接终止。
+      // 第一步：把整篇 blocks 的结构化大纲和文本交给 agents.ts 创建的 blockGroupingAgent。
+      // Agent 只返回 RawGroup；它不会读写 DOCX，也不会生成 groups.json。
       const rawGroups: RawGroup[] = await generateBlockGroups(
         blockGroupingAgent,
         buildGroupingPrompt(blocks),
       );
 
-      // 数据流：LLM 原始分组 → 严格校验/排序后的 GroupPlan。
-      const groups = normalizeGroups(blocks, rawGroups);
+      // 第二步：llm-group-validator.ts 校验 RawGroup 是否引用真实、连续且完整的 blocks，
+      // 再映射为按文档顺序排列的 GroupPlan。
+      const groups = validateAndMapLlmGroups(blocks, rawGroups);
       const groupsPath = path.join(path.dirname(documentPath), 'groups.json');
       const result: GroupingResult = {
         runId,
@@ -234,7 +190,8 @@ export function createGroupBlocksStep(deps: GroupBlocksDeps) {
         })),
       };
 
-      // 数据流：分组结果 → data/documents/{documentId}/groups.json。
+      // 第三步：GroupPlan 去掉内部 blocks 对象，只保留 GroupingResult 需要的摘要字段，
+      // 写入 data/documents/{documentId}/groups.json。
       await writeJsonAtomic(groupsPath, result);
 
       runs.emit(runId, {
@@ -242,9 +199,7 @@ export function createGroupBlocksStep(deps: GroupBlocksDeps) {
         message: `分组完成：${groups.length} 组`,
       });
 
-      // 结果同时进入 RunRegistry，供 /api/runs/:id 查询。
-      await runs.finish(runId, result);
-
+      // 第四步：把分组结果交给下一步 FillData；整个运行要等 Step3 成功后再 finish。
       return result;
     },
   });

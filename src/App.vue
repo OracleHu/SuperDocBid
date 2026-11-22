@@ -1,3 +1,9 @@
+<!--
+  文件：App.vue
+  职责：装配编辑器、聊天面板和 CopilotKit Provider，并维护二者共享的 threadId。
+  数据流：threadId → ChatPane.vue 上传/触发分析；documentFile → EditorPane.vue 本地预览。
+  注意：本文件的“打开 DOCX”只加载编辑器，不会调用后端分析 workflow。
+-->
 <script setup lang="ts">
 import { ref, shallowRef, watchEffect } from 'vue';
 import { CopilotKitProvider } from '@copilotkit/vue/v2';
@@ -16,7 +22,7 @@ const DEFAULT_DOCUMENT_NAME = '未命名文档';
 const runtimeUrl =
   import.meta.env.VITE_COPILOT_RUNTIME_URL ?? '/api/copilotkit';
 
-// 聊天 threadId 持久化在 localStorage，保证上传文档与 Agent run 绑定到同一 thread。
+// ChatPane.vue 上传时会携带这个 threadId，后端也用它把上传文档和 Agent run 关联起来。
 const threadId = ref(
   localStorage.getItem('superdoc.threadId') ?? crypto.randomUUID(),
 );

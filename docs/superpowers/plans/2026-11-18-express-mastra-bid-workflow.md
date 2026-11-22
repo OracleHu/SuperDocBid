@@ -13,7 +13,7 @@
 - [x] **T0.1 SuperDoc SDK 无头解析**
   - `@superdoc/sdk` 精确锁 `2.28.0`（2.29.0 缺 Windows 平台包）。
   - 样例 `C:\Users\wuyc\Documents\公开.docx`：262 块 / 189 非空块，耗时 ~3.4s。
-  - 记录真实字段：`ordinal / nodeId / nodeType / textPreview / text / isEmpty / styleId / headingLevel / numbering / tabCount`。
+  - 记录分析快照字段：`ordinal / nodeId / nodeType / text / isEmpty / styleId / headingLevel / numbering / tabCount`；删除重复的 `textPreview`。
 - [~] **T0.2 Mastra + DeepSeek 结构化输出**
   - `@mastra/core@1.84.0` + `@ai-sdk/openai-compatible@3.0.93` 导入与 Agent 构造通过。
   - 脚本 `npm run spike:mastra` 在占位 Key 时跳过调用。

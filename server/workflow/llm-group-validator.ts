@@ -1,7 +1,9 @@
 /**
- * 文件：grouping.ts
- * 职责：校验 LLM 分组结果，输出按文档顺序排列的章节分组。
- * 数据流：RawGroup[] + SuperdocBlock[] → GroupPlan[]。
+ * 文件：llm-group-validator.ts
+ * 职责：校验 LLM 返回的 RawGroup，并将其映射为与真实 SuperDoc blocks 关联的 GroupPlan。
+ * 数据流：step2-group-generation.ts 收到 LLM 的 RawGroup[]
+ * → 本文件校验 ID/ordinal/覆盖范围并关联真实 blocks → GroupPlan[] → groups.json。
+ * 文件边界：本文件不调用 Agent、不读写文件、不发送进度，只做确定性的校验和映射。
  */
 import type { SuperdocBlock } from '../superdoc';
 import type { RawGroup } from './schemas';
@@ -17,9 +19,9 @@ export interface GroupPlan {
   blocks: SuperdocBlock[];
 }
 
-/** 读取 block 的展示文本；不修改原始对象。 */
+/** 读取分析快照中的唯一正文文本；不修改原始对象。 */
 function blockText(block: SuperdocBlock): string {
-  return block.text ?? block.textPreview ?? '';
+  return block.text ?? '';
 }
 
 function isHeading(block: SuperdocBlock): boolean {
@@ -44,12 +46,12 @@ function titleForBlocks(
 }
 
 /**
- * 数据流：LLM 原始分组 + 原始块 → 严格校验后的 GroupPlan[]。
+ * 数据流：LLM RawGroup[] + 原始 SuperdocBlock[] → 校验并映射为 GroupPlan[]。
  *
  * 分组是硬步骤：未知 ID、重复 ID、空分组、遗漏块、ordinal 不连续、
  * 边界不匹配都会直接抛错；这里不补齐、不丢弃、不去重、不修正模型输出。
  */
-export function normalizeGroups(
+export function validateAndMapLlmGroups(
   blocks: SuperdocBlock[],
   rawGroups: RawGroup[],
 ): GroupPlan[] {

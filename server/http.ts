@@ -1,7 +1,8 @@
 /**
  * 文件：http.ts
- * 职责：Express 应用装配与 HTTP 路由（health、DOCX 上传、run 查询）。
- * 数据流：浏览器请求 → CopilotKit/上传/查询路由 → workflow 与 RunRegistry。
+ * 职责：装配 Express 应用，并提供健康检查、DOCX 上传、运行结果查询和 CopilotKit 路由。
+ * 数据流：浏览器上传 → 本文件保存 DOCX 并绑定 threadId
+ * → chat.ts 启动 workflow → state.ts 管理运行事件/结果 → 本文件提供 GET /api/runs/:id 查询。
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -80,14 +81,20 @@ function safeDocxName(originalName: string): string {
   return `${name}.docx`;
 }
 
-/** 上传路由：接收 multipart DOCX 并绑定到 threadId。 */
+/**
+ * 上传路由：接收 multipart DOCX 并绑定到 threadId。
+ * 数据流分三步：
+ * 1. multer 将 file 写入 data/documents/{documentId}/{原文件名}；
+ * 2. 校验 file、threadId 和大小后，DocumentRegistry 保存 documentId ↔ threadId 关系；
+ * 3. 返回 UploadedDocumentInfo。此处不解析 DOCX，也不启动 workflow，分析由 chat.ts 触发。
+ */
 export function createDocumentsRouter(
   options: DocumentsRouterOptions,
 ): Router {
   const { documentsDir, uploadMaxMb, registry } = options;
   mkdirSync(documentsDir, { recursive: true });
 
-  // 数据流：multipart 文件 → data/documents/{documentId}/{原文件名} → registry → 201。
+  // 上传数据流：multipart file + threadId → 文档目录中的原始 DOCX → DocumentRegistry 绑定关系 → 201。
   const storage = multer.diskStorage({
     destination: (request, _file, callback) => {
       const documentId = (request as UploadRequest).documentId;
@@ -162,7 +169,8 @@ export function createDocumentsRouter(
         return;
       }
 
-      // 同一 thread 后上传的文件会覆盖旧绑定。
+      // 同一 thread 后上传的文件会覆盖旧绑定；真正启动 workflow 由 chat.ts 的 AG-UI run 完成。
+      // 第二阶段：只保存“文档在哪里”和“属于哪个 thread”，不把 blocks 提前读入内存。
       const stored = registry.bind({
         documentId: documentId ?? randomUUID(),
         threadId,
@@ -179,6 +187,7 @@ export function createDocumentsRouter(
         size: stored.size,
         uploadedAt: stored.uploadedAt,
       };
+      // 第三阶段：客户端拿到上传确认后，由 ChatPane.vue 发起 AG-UI run。
       response.status(201).json(info);
     },
   );
@@ -236,7 +245,10 @@ export interface RunsRouterOptions {
   runs: RunRegistry;
 }
 
-/** run 查询路由：优先读内存，进程重启后回退读取落盘结果。 */
+/**
+ * run 查询路由：优先读内存，进程重启后回退读取落盘结果。
+ * 数据来源：state.ts 的 RunRegistry；最终结果文件为 data/runs/{runId}.json。
+ */
 export function createRunsRouter(options: RunsRouterOptions): Router {
   const { runs } = options;
   const router = Router();

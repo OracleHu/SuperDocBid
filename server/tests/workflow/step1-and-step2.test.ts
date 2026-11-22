@@ -1,4 +1,4 @@
-/** 文件：steps.test.ts；覆盖：解析、分组、提示词与完整两步 workflow。 */
+/** 文件：step1-and-step2.test.ts；覆盖两个 workflow 步骤、分组提示词与完整 workflow。 */
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,7 @@ import type { Agent } from '@mastra/core/agent';
 import type { GroupingResult } from '../../../shared/contracts';
 import type { RunEvent, RunRegistry } from '../../state';
 import type { SuperdocApi, SuperdocBlock } from '../../superdoc';
-import { createBidWorkflow } from '../../analysis';
+import { createBidWorkflow } from '../../workflow/runtime';
 import {
   GroupingOutputSchema,
   type ParseOutput,
@@ -18,9 +18,9 @@ import {
 import {
   buildGroupingPrompt,
   createGroupBlocksStep,
-  createParseDocumentStep,
   GROUPING_SYSTEM_PROMPT,
-} from '../../workflow/steps';
+} from '../../workflow/step2-group-generation';
+import { createParseDocumentStep } from '../../workflow/step1-document-parse';
 
 type RecordedEvent = { runId: string; event: Omit<RunEvent, 'at'> };
 
@@ -109,7 +109,7 @@ async function withTempDir(run: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
-test('parse-document preserves raw fields and saves blocks.json', async () => {
+test('parse-document removes duplicate textPreview and preserves other fields', async () => {
   await withTempDir(async (dir) => {
     const calls: unknown[] = [];
     const rawBlocks = [
@@ -159,10 +159,10 @@ test('parse-document preserves raw fields and saves blocks.json', async () => {
         options: { includeText: true },
       },
     ]);
-    assert.equal(
+    assert.notEqual(
       (output as ParseOutput).blocks,
       rawBlocks,
-      'blocks must pass through by reference, not be remapped',
+      'workflow blocks should be an analysis snapshot',
     );
 
     const first = (output as ParseOutput).blocks[0] as unknown as {
@@ -173,6 +173,11 @@ test('parse-document preserves raw fields and saves blocks.json', async () => {
     assert.equal(first.text, '  技术方案\n', 'text must not be trimmed');
     assert.deepEqual(first.paragraphNumbering, { numId: 1, level: 1 });
     assert.equal(first.extraField, 'keep-me');
+    assert.equal(
+      'textPreview' in first,
+      false,
+      'duplicate textPreview must not enter workflow blocks',
+    );
 
     assert.deepEqual(
       events.map((entry) => entry.event.type),
@@ -184,7 +189,15 @@ test('parse-document preserves raw fields and saves blocks.json', async () => {
       await readFile(path.join(dir, 'blocks.json'), 'utf8'),
     ) as { total: number; blocks: unknown[] };
     assert.equal(persisted.total, rawBlocks.length);
-    assert.deepEqual(persisted.blocks, rawBlocks);
+    assert.deepEqual(
+      persisted.blocks,
+      rawBlocks.map(({ textPreview: _textPreview, ...block }) => block),
+    );
+    assert.equal(
+      'textPreview' in (persisted.blocks[0] as object),
+      false,
+      'blocks.json must not contain duplicate textPreview',
+    );
   });
 });
 
@@ -231,7 +244,8 @@ test('group-blocks writes groups.json and returns a GroupingResult', async () =>
       ['step_started', 'step_completed'],
     );
     assert.match(events.at(-1)?.event.message ?? '', /分组完成：1 组/);
-    assert.deepEqual(finished, [output]);
+    // 分组步骤完成后仍需进入 Step3，因此此时不能提前 finish 运行。
+    assert.deepEqual(finished, []);
 
     const persisted = JSON.parse(
       await readFile(path.join(dir, 'groups.json'), 'utf8'),
@@ -393,7 +407,7 @@ test('分组 schema 使用补充标书材料分类', () => {
 
 test('the composed workflow runs parse → group and returns a GroupingResult', async () => {
   await withTempDir(async (dir) => {
-    const { runs, finished } = createFakeRuns();
+    const { runs, events, finished } = createFakeRuns();
     const superdocApi = {
       readBlocks: async () => ({
         total: 2,
@@ -427,11 +441,34 @@ test('the composed workflow runs parse → group and returns a GroupingResult', 
         },
       }),
     } as unknown as Agent;
+    const fillDataAgent = {
+      generate: async () => ({
+        object: {
+          blockPlans: blocks.map((current, index) => ({
+            nodeId: current.nodeId,
+            ordinal: current.ordinal,
+            nodeType: current.nodeType,
+            sourceText: current.text ?? '',
+            reason: index === 0 ? '测试填充。' : '测试保持不动。',
+            data:
+              index === 0
+                ? {
+                    kind: 'fill_slot',
+                    slotText: current.text ?? '技术方案',
+                    value: '测试项目名称',
+                  }
+                : null,
+          })),
+          warnings: [],
+        },
+      }),
+    } as unknown as Agent;
 
     const workflow = createBidWorkflow({
       runs,
       superdocApi,
       blockGroupingAgent,
+      fillDataAgent,
     });
     const run = await workflow.createRun();
     const output = await run.start({ inputData: workflowInputFor(dir) });
@@ -446,11 +483,23 @@ test('the composed workflow runs parse → group and returns a GroupingResult', 
       assert.equal(output.result.groupsPath, path.join(dir, 'groups.json'));
     }
     assert.equal(finished.length, 1);
+    assert.deepEqual(
+      events.map((entry) => entry.event.type),
+      [
+        'step_started',
+        'step_completed',
+        'step_started',
+        'step_completed',
+        'step_started',
+        'step_completed',
+      ],
+    );
     const persistedBlocks = JSON.parse(
       await readFile(path.join(dir, 'blocks.json'), 'utf8'),
     ) as { total: number };
     assert.equal(persistedBlocks.total, 2);
     assert.ok(await readFile(path.join(dir, 'groups.json'), 'utf8'));
+    assert.ok(await readFile(path.join(dir, 'fill-data', 'g1.json'), 'utf8'));
   });
 });
 
@@ -490,11 +539,15 @@ test('the composed workflow fails when grouping is invalid', async () => {
         },
       }),
     } as unknown as Agent;
+    const fillDataAgent = {
+      generate: async () => ({ object: { blockPlans: [], warnings: [] } }),
+    } as unknown as Agent;
 
     const workflow = createBidWorkflow({
       runs,
       superdocApi,
       blockGroupingAgent,
+      fillDataAgent,
     });
     const run = await workflow.createRun();
     const output = await run.start({ inputData: workflowInputFor(dir) });
