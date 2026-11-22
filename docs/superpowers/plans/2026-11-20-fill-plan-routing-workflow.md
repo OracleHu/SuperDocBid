@@ -93,7 +93,7 @@ type FillPlan = {
 type OperationTarget = {
   nodeId: string;
   ordinal: number;
-  expectedText?: string;
+  sourceText?: string;
 };
 ~~~
 
@@ -130,7 +130,7 @@ type FillOperation =
 设计要求：
 
 - nodeId 和 ordinal 必须同时返回。
-- expectedText 用于防止文档在生成计划后被修改。
+- sourceText 用于记录生成计划时的原文，防止文档在生成计划后被修改。
 - replace_placeholder 必须保留占位符原文，不能只返回替换后的值。
 - set_block_text 默认禁止用于固定法律声明，除非明确标记为人工确认。
 - fill_table_cell 必须指向具体单元格，不允许只指向整张表。
@@ -324,7 +324,7 @@ type FillOperation =
 ### 8.3 文档一致性校验
 
 - 重新读取当前文档状态。
-- 对比 expectedText 与当前 Block 文本。
+- 对比 sourceText 与当前 Block 文本。
 - 文档 revision 未变化，或变化后重新生成计划。
 - 目标 Block 类型符合 action：
   - 文本操作不能作用于 image。
@@ -573,7 +573,7 @@ data/documents/{documentId}/
 - nodeId 不存在。
 - ordinal 与 nodeId 不匹配。
 - 目标不属于 Group。
-- expectedText 已变化。
+- sourceText 已变化。
 - 两个操作修改同一目标。
 - 替换占位符不存在。
 - 修改固定表头或法律声明。

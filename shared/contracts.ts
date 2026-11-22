@@ -1,3 +1,8 @@
+/**
+ * 文件：contracts.ts
+ * 职责：定义前后端共享的业务结果契约，约束 workflow 落盘结果和 HTTP 返回结果。
+ * 数据流：workflow/runtime.ts 生成 GroupingResult → state.ts 持久化 → http.ts 查询 → 前端读取。
+ */
 import { z } from 'zod';
 
 /** 商务标书分组的业务分类。 */

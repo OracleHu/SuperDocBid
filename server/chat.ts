@@ -1,9 +1,11 @@
 /**
  * 文件：chat.ts
- * 职责：CopilotKit runtime 与自定义 AG-UI Agent，把 workflow 事件写成聊天文本流。
- * 数据流：threadId → 上传文档 → workflow → 进度文本流/完成提示。
+ * 职责：连接 CopilotKit/AG-UI 与标书分析 workflow，把运行事件转换为前端可见的聊天文本。
+ * 数据流：AG-UI 请求携带 threadId → DocumentRegistry 取已上传 DOCX → RunRegistry 创建运行
+ * → runtime.ts 启动 workflow → RunRegistry 事件 → AG-UI 文本流 → 前端聊天窗口。
  */
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { CopilotRuntime } from '@copilotkit/runtime/v2';
 import { createCopilotExpressHandler } from '@copilotkit/runtime/v2/express';
 import { AbstractAgent } from '@ag-ui/client';
@@ -42,11 +44,20 @@ function errorMessage(error: unknown): string {
 
 /** 数据流：GroupingResult → 聊天里的完成提示（不展示分组明细）。 */
 function buildSummary(result: GroupingResult): string {
+  const firstGroup = result.groups[0];
+  const fillDataPath = firstGroup
+    ? path.join(
+        path.dirname(result.documentPath),
+        'fill-data',
+        `${firstGroup.groupId}.json`,
+      )
+    : undefined;
   return [
-    '### 分组完成',
+    '### 分析完成',
     '',
     `共 ${result.groups.length} 组。`,
     `结果已保存：${result.groupsPath}`,
+    fillDataPath ? `首个 Group 填充数据：${fillDataPath}` : '',
     `运行 ID：${result.runId}`,
   ].join('\n');
 }
@@ -54,6 +65,7 @@ function buildSummary(result: GroupingResult): string {
 /**
  * 自定义 AG-UI Agent：把一次 CopilotKit run 转成 Mastra workflow 调用，
  * 并把 RunRegistry 事件实时写成聊天文本流。
+ * 这里不直接解析文档；它只负责找到文档、创建 runId、启动 runtime.ts 和转发状态。
  */
 export class BidWorkflowAgent extends AbstractAgent {
   private readonly deps: CopilotDeps;
@@ -115,7 +127,7 @@ export class BidWorkflowAgent extends AbstractAgent {
         role: 'assistant',
       });
 
-      // 数据流：threadId → 上传文档；上传后前端自动触发本次 run。
+      // 第一步：根据 threadId 找到 http.ts 上传路由已经保存并绑定的 DOCX。
       const stored = documents.getForThread(input.threadId);
 
       if (!stored) {
@@ -124,19 +136,21 @@ export class BidWorkflowAgent extends AbstractAgent {
         return;
       }
 
+      // 第二步：创建 running 记录；后续步骤事件和最终结果都挂在这个 runId 下。
       const record = runs.create({
         threadId: input.threadId,
         documentId: stored.documentId,
       });
       append(`开始分析「${stored.originalName}」…\n`);
 
-      // 数据流：RunRegistry 事件 → 聊天文本增量。
+      // 第三步：订阅 workflow 步骤事件，把“解析/分组/完成”等状态实时转成聊天增量。
       const unsubscribe = runs.subscribe(record.runId, (event) => {
         append(`\n• ${event.message}`);
       });
 
       void (async () => {
         try {
+          // 第四步：runtime.ts 使用同一个 runId 执行 parse → group，并返回 groups.json 对应结果。
           const result = await startWorkflow({
             runId: record.runId,
             documentId: stored.documentId,

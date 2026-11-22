@@ -37,7 +37,7 @@
   https://docs.superdoc.dev/document-api/reference/blocks/list/
 - 本机验证：`@superdoc/sdk@2.28.0` + `@superdoc/sdk-windows-x64@2.28.0` 可用；
   `2.29.0` 的 Windows 平台包未发布，因此精确锁 `2.28.0`。
-- 真实块字段：`ordinal / nodeId / nodeType / textPreview / text / isEmpty / styleId / headingLevel / numbering / tabCount`。
+- 解析快照字段：`ordinal / nodeId / nodeType / text / isEmpty / styleId / headingLevel / numbering / tabCount`；`textPreview` 与 `text` 重复，不落盘。
 - 表格块 `nodeId` 形如 `tbl:...`，`includeText: true` 时 `text` 为单元格拼接文本。
 
 ## 4. 架构

@@ -1,3 +1,10 @@
+<!--
+  文件：ChatPane.vue
+  职责：提供“上传 DOCX 并自动开始分析”的前端入口，以及显示 workflow 进度。
+  数据流：文件选择 → api/client.ts 上传 → threadId 绑定文档 → AG-UI run
+  → server/chat.ts → workflow → blocks.json/groups.json → 进度显示。
+  注意：这里的上传才会触发后端分析；App.vue 的“打开 DOCX”只负责编辑器预览。
+-->
 <script setup lang="ts">
 import { ref } from 'vue';
 import { CopilotChat, useAgent } from '@copilotkit/vue/v2';
@@ -29,7 +36,11 @@ function openFilePicker(): void {
   fileInput.value?.click();
 }
 
-/** 上传成功后自动触发一次聊天 run；进度由后端通过 AG-UI 推送到聊天区。 */
+/**
+ * 上传成功后自动触发一次聊天 run。
+ * run 使用同一个 threadId，因此后端可以通过 threadId 找到刚上传的 DOCX；
+ * workflow 的解析、分组和错误信息由 AG-UI 流回聊天区。
+ */
 async function triggerGrouping(): Promise<void> {
   const current = agent.value;
   if (!current) {
@@ -63,10 +74,11 @@ async function handleFileChange(event: Event): Promise<void> {
   uploading.value = true;
 
   try {
-    // 数据流：本地文件 + threadId → 后端 multipart 上传 → 文档绑定。
+    // 第一步：本地 File + threadId → POST /api/documents → 后端 DocumentRegistry 绑定。
     uploaded.value = await uploadDocument(file, props.threadId);
 
-    // 上传完成后自动触发分组；不等待 run 结束，进度由聊天流展示。
+    // 第二步：上传成功后只负责发起 AG-UI run，不在前端执行解析或分组。
+    // 后端会用相同 threadId 找回文档，并把进度事件流回 CopilotChat。
     void triggerGrouping().catch((error: unknown) => {
       uploadError.value = `启动分析失败：${toErrorMessage(error)}`;
     });

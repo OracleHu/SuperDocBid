@@ -1,58 +1,27 @@
 /**
- * 文件：analysis.ts
- * 职责：分组模型与 Agent 创建、两步 workflow 组装、workflow 启动器。
- * 数据流：DOCX → 解析块 → LLM 分组 → GroupingResult。
+ * 文件：runtime.ts
+ * 职责：创建标书分析运行时，串联 workflow 步骤，并把 Mastra 的运行结果转换成业务结果。
+ * 数据流：HTTP/AG-UI 请求 → createBidRuntime → step1-document-parse.ts
+ * → step2-group-generation.ts → step3-fill-data-generation.ts → GroupingResult。
+ * Agent 位置：Agent 实例和模型选择统一定义在同目录的 agents.ts，本文件只负责编排和启动。
+ * 输入/输出：WorkflowInput（runId、documentPath 等）→ 三个 step 文件
+ * → WorkflowOutput（GroupingResult）。
  */
-import { Agent } from '@mastra/core/agent';
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createWorkflow } from '@mastra/core/workflows';
-import type { GroupingResult } from '../shared/contracts';
-import type { AppConfig, LlmProvider } from './config';
-import type { RunRegistry } from './state';
-import type { SuperdocApi } from './superdoc';
-import {
-  createGroupBlocksStep,
-  createParseDocumentStep,
-  GROUPING_SYSTEM_PROMPT,
-} from './workflow/steps';
+import type { Agent } from '@mastra/core/agent';
+import type { GroupingResult } from '../../shared/contracts';
+import type { AppConfig } from '../config';
+import type { RunRegistry } from '../state';
+import type { SuperdocApi } from '../superdoc';
+import { createGroupBlocksStep } from './step2-group-generation';
+import { createParseDocumentStep } from './step1-document-parse';
+import { createFillDataStep } from './step3-fill-data-generation';
+import { createWorkflowAgents } from './agents';
 import {
   WorkflowInputSchema,
   WorkflowOutputSchema,
   type WorkflowInput,
-} from './workflow/schemas';
-
-/** provider 配置 → AI SDK 模型。 */
-export function modelForProvider(config: AppConfig, provider: LlmProvider) {
-  if (provider === 'deepseek') {
-    return createOpenAICompatible({
-      name: 'deepseek',
-      baseURL: config.deepseek.baseURL,
-      apiKey: config.deepseek.apiKey,
-    }).chatModel(config.deepseek.model);
-  }
-
-  return createOpenAICompatible({
-    name: 'vllm',
-    baseURL: config.vllm.baseURL,
-    apiKey: config.vllm.apiKey,
-  }).chatModel(config.vllm.model);
-}
-
-export interface MastraWorkflowAgents {
-  blockGroupingAgent: Agent;
-}
-
-/** 组装分组的 Agent；模型由 GROUP_PROVIDER 决定。 */
-export function createMastraAgents(config: AppConfig): MastraWorkflowAgents {
-  return {
-    blockGroupingAgent: new Agent({
-      id: 'block-grouping-agent',
-      name: 'Block Grouping Agent',
-      instructions: GROUPING_SYSTEM_PROMPT,
-      model: modelForProvider(config, config.groupProvider),
-    }),
-  };
-}
+} from './schemas';
 
 /** 组装一次标书分析运行所需的依赖。 */
 export interface CreateBidRuntimeOptions {
@@ -61,14 +30,15 @@ export interface CreateBidRuntimeOptions {
   superdocApi: SuperdocApi;
 }
 
-/** 组装一次标书分析所需的 Agent 与 workflow。 */
+/** 组装一次标书分析所需的 Agent 与 workflow；Agent 创建委托给 agents.ts。 */
 export function createBidRuntime(options: CreateBidRuntimeOptions) {
   const { config, runs, superdocApi } = options;
-  const agents = createMastraAgents(config);
+  const agents = createWorkflowAgents(config);
   const bidAnalysisWorkflow = createBidWorkflow({
     runs,
     superdocApi,
     blockGroupingAgent: agents.blockGroupingAgent,
+    fillDataAgent: agents.fillDataAgent,
   });
 
   return { bidAnalysisWorkflow };
@@ -112,34 +82,46 @@ export function createWorkflowStarter(workflow: BidAnalysisWorkflow) {
   };
 }
 
-/** workflow 编排的依赖。 */
+/** workflow 编排的依赖；测试可注入 fake Agent 和 SuperDoc API。 */
 export interface BidWorkflowDeps {
   runs: RunRegistry;
   superdocApi: SuperdocApi;
   blockGroupingAgent: Agent;
+  fillDataAgent: Agent;
 }
 
 /**
- * 数据流：DOCX → 块 → LLM 分组 → 落盘。
+ * 数据流：DOCX → step1-document-parse.ts 解析 blocks
+ * → step2-group-generation.ts 调用 agents.ts 中的 blockGroupingAgent
+ * → llm-group-validator.ts 校验映射 → groups.json
+ * → step3-fill-data-generation.ts 调用 fillDataAgent → fill-data/{groupId}.json。
  *
  * 步骤依赖通过闭包注入，便于单测替换为 fake；Mastra 只负责编排。
  */
 export function createBidWorkflow(deps: BidWorkflowDeps) {
-  const parseStep = createParseDocumentStep({
+  // 第一步：读取 DOCX 的顶层 Block，生成分析快照并写入 blocks.json。
+  const parseDocumentWithSuperdocStep = createParseDocumentStep({
     runs: deps.runs,
     superdocApi: deps.superdocApi,
   });
-  const groupStep = createGroupBlocksStep({
+  // 第二步：把第一步的 blocks 和 agents.ts 创建的 Agent 注入分组步骤，再写入 groups.json。
+  const groupBlocksWithAgentStep = createGroupBlocksStep({
     runs: deps.runs,
     blockGroupingAgent: deps.blockGroupingAgent,
   });
+  // 第三步：只选择第一个 Group，为其全部 Block 生成带位置的业务填充数据并落盘。
+  const fillDataForFirstGroupStep = createFillDataStep({
+    runs: deps.runs,
+    fillDataAgent: deps.fillDataAgent,
+  });
 
   return createWorkflow({
-    id: 'bid-grouping',
+    id: 'bid-document-analysis',
     inputSchema: WorkflowInputSchema,
     outputSchema: WorkflowOutputSchema,
   })
-    .then(parseStep)
-    .then(groupStep)
+    .then(parseDocumentWithSuperdocStep)
+    .then(groupBlocksWithAgentStep)
+    .then(fillDataForFirstGroupStep)
     .commit();
 }

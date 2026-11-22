@@ -1,13 +1,15 @@
-/** 文件：analysis.test.ts；覆盖：模型选择、Agent 创建、workflow 启动器错误归一化。 */
+/** 文件：runtime.test.ts；覆盖：Agent 模型选择、Agent 创建、workflow 启动器错误归一化。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadConfig } from '../config';
+import { loadConfig } from '../../config';
 import {
-  createMastraAgents,
-  createWorkflowStarter,
+  createWorkflowAgents,
   modelForProvider,
+} from '../../workflow/agents';
+import {
+  createWorkflowStarter,
   type BidAnalysisWorkflow,
-} from '../analysis';
+} from '../../workflow/runtime';
 
 const deepseekConfig = loadConfig({
   DEEPSEEK_API_KEY: 'sk-test-key',
@@ -35,11 +37,13 @@ test('modelForProvider selects the vLLM model', () => {
   assert.equal(model.modelId, 'Qwen/Qwen3-32B');
 });
 
-test('createMastraAgents builds the grouping agent', async () => {
-  const agents = createMastraAgents(deepseekConfig);
+test('createWorkflowAgents builds the grouping agent', async () => {
+  const agents = createWorkflowAgents(deepseekConfig);
 
   assert.equal(agents.blockGroupingAgent.id, 'block-grouping-agent');
   assert.match(String(await agents.blockGroupingAgent.getInstructions()), /分组/);
+  assert.equal(agents.fillDataAgent.id, 'fill-data-agent');
+  assert.match(String(await agents.fillDataAgent.getInstructions()), /每一个 Block/);
 });
 
 test('createWorkflowStarter turns a failed result object into an Error', async () => {
