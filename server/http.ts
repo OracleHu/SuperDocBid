@@ -21,6 +21,7 @@ import type {
   UploadedDocumentInfo,
 } from '../shared/contracts';
 import { createCopilotRouter } from './chat';
+import { createTenderRouter } from './tender/http';
 import { modelNameFor, type AppConfig } from './config';
 import type { DocumentRegistry, RunRegistry } from './state';
 import type { WorkflowInput } from './workflow/schemas';
@@ -311,6 +312,7 @@ export function createApp(deps: AppDependencies): Express {
   );
 
   app.use('/api/runs', createRunsRouter({ runs: deps.runs }));
+  app.use('/api/tenders', createTenderRouter());
 
   app.use((_request: Request, response: Response) => {
     response.status(404).json({ code: 'NOT_FOUND', message: '接口不存在。' });

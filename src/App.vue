@@ -90,6 +90,15 @@ function handleFileChange(event: Event): void {
   documentFile.value = file;
 }
 
+function openDeliverable(file: File): void {
+  error.value = null;
+  notice.value = null;
+  superdoc.value = null;
+  ready.value = false;
+  documentName.value = file.name;
+  documentFile.value = file;
+}
+
 function createBlankDocument(): void {
   error.value = null;
   notice.value = null;
@@ -217,7 +226,7 @@ async function exportDocument(): Promise<void> {
           </div>
         </section>
 
-        <ChatPane v-show="showChat" :thread-id="threadId" />
+        <ChatPane v-show="showChat" :thread-id="threadId" @open-deliverable="openDeliverable" />
       </main>
     </div>
   </CopilotKitProvider>
