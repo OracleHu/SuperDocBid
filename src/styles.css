@@ -459,15 +459,15 @@ button {
   white-space: nowrap;
 }
 
-.chat-upload-hint {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
 .upload-error {
   color: var(--danger);
   font-size: 11px;
   font-weight: 600;
+}
+
+.upload-status {
+  color: var(--text-muted);
+  font-size: 11px;
 }
 
 .chat-panel-shell {
@@ -477,14 +477,297 @@ button {
   min-height: 0;
 }
 
-.chat-panel-shell > * {
+.chat-panel-shell > :not(.run-progress) {
   flex: 1;
   min-width: 0;
   min-height: 0;
 }
 
+.workflow-run {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 12px 4px;
+  color: #3c4a62;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.workflow-run-rail {
+  width: 2px;
+  height: 16px;
+  border-radius: 999px;
+  background: rgba(67, 83, 255, 0.45);
+}
+
+.workflow-gear {
+  display: inline-block;
+  color: var(--accent);
+  font-size: 15px;
+  line-height: 1;
+  transform-origin: center;
+  animation: spin 1.2s linear infinite;
+}
+
+.run-progress {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  margin: 12px 16px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #f7f8ff;
+}
+
+.run-meter {
+  position: relative;
+  height: 4px;
+  margin-top: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #e3e7f4;
+}
+
+.run-meter-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.15s ease;
+}
+
+.run-meter.is-indeterminate .run-meter-fill {
+  width: 38%;
+  animation: run-meter-slide 1.15s ease-in-out infinite;
+}
+
+.deliverable-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 16px 0;
+}
+
+.deliverable-tab,
+.deliverable-refresh {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.deliverable-tab.is-active {
+  border-color: rgba(67, 83, 255, 0.45);
+  background: #f4f6ff;
+  color: var(--accent);
+}
+
+.deliverable-tab.is-warning {
+  color: var(--warning);
+}
+
+.deliverable-tab.is-failed {
+  color: var(--danger);
+}
+
+.deliverable-tab:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.decision-card {
+  flex: 0 0 auto;
+  margin: 12px 16px 0;
+  padding: 12px 14px;
+  border: 1px solid rgba(67, 83, 255, 0.28);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(32, 42, 74, 0.06);
+}
+
+.decision-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.decision-card-kicker {
+  min-width: 0;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
+}
+
+.decision-card h2 {
+  margin: 6px 0 8px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.decision-card p {
+  margin: 0 0 6px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.decision-card p strong {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.decision-card-note {
+  color: var(--warning);
+}
+
+.decision-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.decision-card-actions button,
+.decision-abort {
+  padding: 6px 12px;
+  border: 1px solid rgba(67, 83, 255, 0.28);
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.decision-card-actions button.is-quiet {
+  background: #fff;
+  color: var(--text);
+}
+
+.decision-card-actions button:disabled,
+.decision-abort:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.decision-abort {
+  flex: 0 0 auto;
+  background: #fff;
+  color: var(--danger);
+  border-color: rgba(180, 35, 24, 0.28);
+}
+
+.run-progress-step {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.run-progress-action {
+  margin-top: 4px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.run-progress-detail {
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.run-thinking {
+  margin-top: 8px;
+}
+
+.run-thinking-label {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.run-thinking-text {
+  max-height: 140px;
+  margin: 6px 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .chat-panel {
   height: 100%;
+  min-height: 0;
+  --chat-sans: 'Noto Sans SC', 'Segoe UI', 'DengXian', '等线', 'Microsoft YaHei UI', sans-serif;
+  --chat-mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+  font-family: var(--chat-sans);
+  font-feature-settings: 'tnum' 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.chat-panel [data-testid='copilot-chat-view-welcome-screen'] h1 {
+  font-family: var(--chat-sans);
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  line-height: 1.65;
+  color: #3c4a62;
+}
+
+.chat-panel [data-testid='copilot-assistant-message'],
+.chat-panel [data-testid='copilot-user-message'] [class*='prose'] {
+  font-family: var(--chat-sans);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.72;
+  letter-spacing: 0.012em;
+  color: #1a2233;
+}
+
+.chat-panel [data-testid='copilot-assistant-message'] :where(p) {
+  margin-block: 0.35em;
+}
+
+.chat-panel [data-testid='copilot-assistant-message'] :where(p:first-child) {
+  margin-top: 0;
+}
+
+.chat-panel [data-testid='copilot-assistant-message'] :where(p:last-child) {
+  margin-bottom: 0;
+}
+
+.chat-panel textarea[data-testid='copilot-chat-input-textarea'] {
+  font-family: var(--chat-sans);
+  font-size: 14.5px;
+  font-weight: 400;
+  letter-spacing: 0.012em;
+  line-height: 1.65;
+}
+
+.chat-panel :where(code, pre, kbd, samp) {
+  font-family: var(--chat-mono);
+  font-feature-settings: normal;
+  font-variant-numeric: normal;
+  letter-spacing: 0;
 }
 
 .tools-bridge {
@@ -551,6 +834,15 @@ button {
 @keyframes spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@keyframes run-meter-slide {
+  0% {
+    transform: translateX(-130%);
+  }
+  100% {
+    transform: translateX(320%);
   }
 }
 
