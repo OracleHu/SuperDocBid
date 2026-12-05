@@ -292,23 +292,60 @@ function walkVolume(node: OutlineNode, projectId: string, drafts: Map<string, st
   return sections;
 }
 
-function packageCodeOf(title: string, index: number): string {
-  const arabic = /第?\s*(\d+)\s*包|包\s*(\d+)|PKG[-_]?([A-Za-z0-9]+)/i.exec(title);
-  const found = arabic?.[1] ?? arabic?.[2] ?? arabic?.[3];
-  if (found) {
-    return `PKG-${found}`;
+const CHINESE_PACKAGE_DIGITS: Record<string, string> = {
+  一: '1',
+  二: '2',
+  三: '3',
+  四: '4',
+  五: '5',
+  六: '6',
+  七: '7',
+  八: '8',
+  九: '9',
+  十: '10',
+};
+
+/** 只从卷标题取包号，不把正文里的「分包1」「包含1」当成包号。 */
+export function packageCodeOf(title: string, index: number): string {
+  const arabic = /第\s*(\d+)\s*包/.exec(title);
+  if (arabic?.[1]) {
+    return `PKG-${arabic[1]}`;
+  }
+  const chinese = /第\s*([一二三四五六七八九十])\s*包/.exec(title);
+  const digit = chinese?.[1] ? CHINESE_PACKAGE_DIGITS[chinese[1]] : undefined;
+  if (digit) {
+    return `PKG-${digit}`;
+  }
+  const labeled = /投标文件包\s*(\d+)/.exec(title);
+  if (labeled?.[1]) {
+    return `PKG-${labeled[1]}`;
+  }
+  const bare = /(?<!分)包\s*(\d+)/.exec(title);
+  if (bare?.[1]) {
+    return `PKG-${bare[1]}`;
+  }
+  const code = /PKG[-_]?([A-Za-z0-9]+)/i.exec(title);
+  if (code?.[1]) {
+    return `PKG-${code[1]}`;
   }
   return `VOL-${index + 1}`;
 }
 
-function volumeTypeOf(title: string): DeliverableVolumeType {
-  if (/报价|价格|费用/.test(title)) {
+/** 「技术服务费用」归技术；含「报价」时仍归报价。 */
+export function volumeTypeOf(title: string): DeliverableVolumeType {
+  const technical = /技术/.test(title);
+  const quoted = /报价/.test(title);
+  const priced = /价格|费用/.test(title);
+  if (technical && (priced || quoted) && !quoted) {
+    return 'technical';
+  }
+  if (quoted || priced) {
     return 'price';
   }
   if (/商务|资格/.test(title)) {
     return 'commercial';
   }
-  if (/技术/.test(title)) {
+  if (technical) {
     return 'technical';
   }
   return 'other';

@@ -46,18 +46,17 @@ test('ids stay within the documented alphabet', () => {
   assert.match(createWorkflowRunId(now, '4m9p2x'), /^run_20261124_4m9p2x$/);
 });
 
-test('file check accepts a real PDF or DOCX header and rejects anything else', () => {
-  const pdf = checkTenderFile('招标 文件.pdf', pdfBytes(), 25);
-  assert.equal(pdf.safeName, '招标 文件.pdf');
-  assert.equal(originalObjectKey('tnd_20261124_x7k2m9', pdf.safeName),
-    'tenders/tnd_20261124_x7k2m9/original/招标 文件.pdf');
-
-  const docx = checkTenderFile('C:\\temp\\标书.docx', docxBytes(), 25);
+test('file check accepts a DOCX header and rejects PDF and anything else', () => {
+  const docx = checkTenderFile('标书.docx', docxBytes(), 25);
   assert.equal(docx.extension, '.docx');
+  assert.equal(docx.safeName, '标书.docx');
+  assert.equal(originalObjectKey('tnd_20261124_x7k2m9', docx.safeName),
+    'tenders/tnd_20261124_x7k2m9/original/标书.docx');
 
+  assert.throws(() => checkTenderFile('招标 文件.pdf', pdfBytes(), 25), /仅支持 \.docx/);
   assert.throws(() => checkTenderFile('notes.txt', pdfBytes(), 25), /仅支持/);
-  assert.throws(() => checkTenderFile('empty.pdf', Buffer.alloc(0), 25), /空的/);
-  assert.throws(() => checkTenderFile('bad.pdf', Buffer.from('hello'), 25), /文件头无效/);
+  assert.throws(() => checkTenderFile('empty.docx', Buffer.alloc(0), 25), /空的/);
+  assert.throws(() => checkTenderFile('bad.docx', Buffer.from('hello'), 25), /文件头无效/);
 });
 
 test('Docling retries transient HTTP 503 and reads md_content', async () => {
@@ -137,7 +136,7 @@ test('invalid upload does not touch the database or object storage', async () =>
   await assert.rejects(
     () =>
       acceptTenderUpload(
-        { filename: 'bad.pdf', bytes: Buffer.from('hello') },
+        { filename: 'bad.docx', bytes: Buffer.from('hello') },
         {
           projects: {
             async ensureSchema() {},
@@ -169,7 +168,7 @@ test('storage failure removes the project row', async () => {
   await assert.rejects(
     () =>
       acceptTenderUpload(
-        { filename: '招标.pdf', bytes: pdfBytes() },
+        { filename: '招标.docx', bytes: docxBytes() },
         {
           projects: {
             async ensureSchema() {},
@@ -204,7 +203,7 @@ test('storage failure removes the project row', async () => {
 test('successful upload returns parsing and triggers step 1 asynchronously', async () => {
   const triggered: ParseTenderInput[] = [];
   const result = await acceptTenderUpload(
-    { filename: '招标.pdf', bytes: pdfBytes() },
+    { filename: '招标.docx', bytes: docxBytes() },
     {
       projects: {
         async ensureSchema() {},
@@ -230,7 +229,7 @@ test('successful upload returns parsing and triggers step 1 asynchronously', asy
   assert.deepEqual(result, {
     tenderId: 'tnd_20261124_x7k2m9',
     workflowRunId: 'run_20261124_4m9p2x',
-    objectKey: 'tenders/tnd_20261124_x7k2m9/original/招标.pdf',
+    objectKey: 'tenders/tnd_20261124_x7k2m9/original/招标.docx',
     status: 'parsing',
   });
   assert.equal(triggered[0]?.forceReparse, false);

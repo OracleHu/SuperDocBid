@@ -10,6 +10,11 @@ import path from 'node:path';
 import type { TenderEnv } from './env';
 import type { ProjectStore } from './db';
 import {
+  fillMasterDocx,
+  prepareBatchExportDeliverables,
+  resumeStatusForHold,
+} from './deliverable-template';
+import {
   backfillDocx,
   buildBidDocx,
   buildCheckReport,
@@ -51,9 +56,11 @@ export interface ExportBidInput {
 export interface ExportBidOutput {
   tenderId: string;
   workflowRunId: string;
-  status: 'completed' | 'export_failed' | 'skipped';
+  status: 'completed' | 'export_failed' | 'skipped' | 'held';
   errorMessage?: string;
   deliverables?: BidDeliverable[];
+  exportedIds?: string[];
+  skippedIds?: string[];
 }
 
 export interface ExportBidDeps {
@@ -65,6 +72,7 @@ export interface ExportBidDeps {
     | 'beginChainedExport'
     | 'markExportCompleted'
     | 'markExportFailed'
+    | 'holdBatchExport'
     | 'listLatestDrafts'
     | 'saveDeliverables'
   >;
@@ -131,8 +139,18 @@ export async function exportBidStep(input: ExportBidInput, deps: ExportBidDeps):
       thinking: null,
     });
     const images = await loadImages(spec.attachmentAssembly?.items ?? [], deps);
+    const known = selected.map((plan) => {
+      const previous = (spec.deliverables ?? []).find((item) => item.deliverableId === plan.deliverableId);
+      return previous ?? placeholderDeliverable(plan);
+    });
+    const prepared = prepareBatchExportDeliverables(known);
+    const skippedDeliverables = prepared.skipped;
+    const readyIds = new Set(prepared.ready.map((item) => item.deliverableId));
     const rendered: BidDeliverable[] = [];
     for (const plan of selected) {
+      if (!readyIds.has(plan.deliverableId)) {
+        continue;
+      }
       const previous = (spec.deliverables ?? []).find((item) => item.deliverableId === plan.deliverableId);
       rendered.push(await exportOne(
         plan,
@@ -145,7 +163,34 @@ export async function exportBidStep(input: ExportBidInput, deps: ExportBidDeps):
         now(),
       ));
     }
-    const merged = mergeDeliverables(spec.deliverables ?? [], rendered);
+    const merged = mergeDeliverables(spec.deliverables ?? [], [...rendered, ...skippedDeliverables]);
+    if (skippedDeliverables.length > 0 && input.exportMode === 'batch_export') {
+      const resumeStatus = resumeStatusForHold(Boolean(spec.attachmentAssembly));
+      const exportedIds = rendered.filter((item) => item.docxObjectKey).map((item) => item.deliverableId);
+      const skippedIds = skippedDeliverables.map((item) => item.deliverableId);
+      const message = `以下分册尚未绑定模板，已跳过导出：${skippedDeliverables.map((item) => item.tabTitle).join('、') || '无'}。`;
+      await deps.projects.holdBatchExport({
+        tenderId: input.tenderId,
+        workflowRunId: input.workflowRunId,
+        deliverables: merged,
+        exportHold: {
+          exportedIds,
+          skippedIds,
+          skippedTitles: skippedDeliverables.map((item) => item.tabTitle),
+          resumeStatus,
+        },
+        errorMessage: message,
+      });
+      return {
+        tenderId: input.tenderId,
+        workflowRunId: input.workflowRunId,
+        status: 'held',
+        errorMessage: message,
+        deliverables: merged,
+        exportedIds,
+        skippedIds,
+      };
+    }
     if (input.exportMode === 'batch_export') {
       const failedAll = rendered.length > 0 && rendered.every((item) => item.tabStatus === 'failed');
       if (failedAll) {
@@ -195,12 +240,13 @@ async function exportOne(
 ): Promise<BidDeliverable> {
   const version = input.exportMode === 'single_doc_check_only' ? previous?.docVersion ?? 0 : (previous?.docVersion ?? 0) + 1;
   const base: BidDeliverable = {
+    ...carryTemplate(previous),
     deliverableId: plan.deliverableId,
     tabTitle: plan.tabTitle,
     packageCode: plan.packageCode,
     volumeType: plan.volumeType,
     isolationScope: { allowedSectionIds: plan.allowedSectionIds, forbiddenKeywords: plan.forbiddenKeywords },
-    bodyStartPdfPage: plan.bodyStartPdfPage,
+    bodyStartPdfPage: previous?.templateSpec?.bodyStartPdfPage ?? plan.bodyStartPdfPage,
     docVersion: version,
     tabStatus: 'rendering',
     docxObjectKey: previous?.docxObjectKey ?? null,
@@ -213,7 +259,16 @@ async function exportOne(
     return { ...base, tabStatus: statusOf(report), checkReport: report };
   }
   const localImages = images.filter((image) => plan.sections.some((section) => section.nodeId === image.sectionNodeId));
-  const built = await buildBidDocx(plan.sections, localImages);
+  const masterKey = previous?.templateReady ? previous.templateSpec?.baseTemplateObjectKey : undefined;
+  let choiceWarnings: string[] = [];
+  let missingRequired: string[] = [];
+  const built = masterKey
+    ? await fillFromMaster(masterKey, previous?.templateSpec, plan.sections, deps).then((filled) => {
+        choiceWarnings = filled.choiceWarnings;
+        missingRequired = filled.missingRequired;
+        return { docx: filled.docx, bookmarks: filled.bookmarks };
+      })
+    : await buildBidDocx(plan.sections, localImages);
   let pages: Record<string, number> = {};
   let pageFillError: string | undefined;
   try {
@@ -227,6 +282,19 @@ async function exportOne(
   const key = deliverableDocxKey(input.tenderId, plan.deliverableId, version);
   await deps.storage.putObject(key, filled.docx, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
   const report = checkPlan(plan, input.exportMode, checkedAt, sectionText(plan), filled.unresolved, attachments, deviations, pageFillError);
+  for (const warning of choiceWarnings) {
+    report.findings.push({ severity: 'warning', code: 'CHOICE_PENDING', message: warning });
+    report.warningCount += 1;
+  }
+  if (missingRequired.length > 0) {
+    report.findings.push({
+      severity: 'error',
+      code: 'REQUIRED_SLOT_MISSING',
+      message: `母版缺少必填槽位：${missingRequired.join('、')}`,
+    });
+    report.errorCount += missingRequired.length;
+    report.passed = false;
+  }
   return {
     ...base,
     docVersion: version,
@@ -235,6 +303,56 @@ async function exportOne(
     sectionPages: pages,
     checkReport: report,
   };
+}
+
+function placeholderDeliverable(plan: DeliverablePlan): BidDeliverable {
+  return {
+    deliverableId: plan.deliverableId,
+    tabTitle: plan.tabTitle,
+    packageCode: plan.packageCode,
+    volumeType: plan.volumeType,
+    isolationScope: { allowedSectionIds: plan.allowedSectionIds, forbiddenKeywords: plan.forbiddenKeywords },
+    bodyStartPdfPage: plan.bodyStartPdfPage,
+    docVersion: 0,
+    tabStatus: 'draft',
+    docxObjectKey: null,
+    sectionPages: {},
+    checkReport: null,
+  };
+}
+
+function carryTemplate(previous: BidDeliverable | undefined): Partial<BidDeliverable> {
+  if (!previous) {
+    return {};
+  }
+  return {
+    templateSpec: previous.templateSpec,
+    previousTemplateSpec: previous.previousTemplateSpec,
+    templateReady: previous.templateReady,
+    formatPolicy: previous.formatPolicy,
+    formatFacts: previous.formatFacts,
+    tailOrderConfirmed: previous.tailOrderConfirmed,
+    lastFailure: previous.lastFailure,
+    lastError: previous.lastError,
+    pendingSegments: previous.pendingSegments,
+    previousDocVersion: previous.docVersion,
+    previousDocxObjectKey: previous.docxObjectKey,
+    leafSectionIds: previous.leafSectionIds,
+    attachmentBindings: previous.attachmentBindings,
+  };
+}
+
+async function fillFromMaster(
+  objectKey: string,
+  spec: BidDeliverable['templateSpec'],
+  sections: ExportSection[],
+  deps: ExportBidDeps,
+) {
+  if (!spec) {
+    throw new Error('母版规格不存在。');
+  }
+  const master = await deps.storage.getObject(objectKey);
+  return fillMasterDocx(master, spec, sections);
 }
 
 function sectionText(plan: DeliverablePlan): string {

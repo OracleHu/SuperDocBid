@@ -5,13 +5,12 @@
 import path from 'node:path';
 import { TenderHttpError } from './types';
 
-const PDF_MIME = 'application/pdf';
 const DOCX_MIME =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
 export interface CheckedTenderFile {
   safeName: string;
-  extension: '.pdf' | '.docx';
+  extension: '.docx';
   contentType: string;
 }
 
@@ -22,15 +21,11 @@ export function safeTenderFilename(originalName: string): string {
     .replace(/[. ]+$/g, '')
     .trim();
   const extension = path.extname(base).toLowerCase();
-  if (extension !== '.pdf' && extension !== '.docx') {
-    throw new TenderHttpError('仅支持 .pdf 或 .docx 文件。', 400, 'INVALID_FILE');
+  if (extension !== '.docx') {
+    throw new TenderHttpError('仅支持 .docx 文件。', 400, 'INVALID_FILE');
   }
   const stem = base.slice(0, -extension.length).slice(0, 120) || 'tender';
   return `${stem}${extension}`;
-}
-
-function hasPdfHeader(bytes: Buffer): boolean {
-  return bytes.subarray(0, 5).toString('utf8').startsWith('%PDF-');
 }
 
 function hasZipHeader(bytes: Buffer): boolean {
@@ -57,18 +52,10 @@ export function checkTenderFile(
   }
 
   const safeName = safeTenderFilename(originalName);
-  const extension = path.extname(safeName).toLowerCase() as '.pdf' | '.docx';
-  if (extension === '.pdf') {
-    if (!hasPdfHeader(bytes)) {
-      throw new TenderHttpError('PDF 文件头无效或文件已损坏。', 400, 'CORRUPTED_FILE');
-    }
-    return { safeName, extension, contentType: PDF_MIME };
-  }
-
   if (!hasZipHeader(bytes)) {
     throw new TenderHttpError('DOCX 文件头无效或文件已损坏。', 400, 'CORRUPTED_FILE');
   }
-  return { safeName, extension, contentType: DOCX_MIME };
+  return { safeName, extension: '.docx', contentType: DOCX_MIME };
 }
 
 export function originalObjectKey(tenderId: string, safeName: string): string {

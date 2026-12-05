@@ -109,8 +109,18 @@ export interface SuperdocApi {
     handle: SuperdocDocumentHandle,
     input: SuperdocTextReplacementInput,
   ): Promise<SuperdocWriteResult>;
+  /** 与 replaceText 相同，但不加黄色底色。步骤七填母版时使用。 */
+  replaceTextPlain(
+    handle: SuperdocDocumentHandle,
+    input: SuperdocTextReplacementInput,
+  ): Promise<SuperdocWriteResult>;
   /** 在唯一锚点段落之后插入黄色底色的新段落。 */
   insertParagraphAfter(
+    handle: SuperdocDocumentHandle,
+    input: SuperdocParagraphInsertInput,
+  ): Promise<SuperdocWriteResult>;
+  /** 与 insertParagraphAfter 相同，但不加黄色底色。 */
+  insertParagraphAfterPlain(
     handle: SuperdocDocumentHandle,
     input: SuperdocParagraphInsertInput,
   ): Promise<SuperdocWriteResult>;
@@ -119,8 +129,18 @@ export interface SuperdocApi {
     handle: SuperdocDocumentHandle,
     input: SuperdocTableCellWriteInput,
   ): Promise<SuperdocWriteResult>;
+  /** 与 writeTableCell 相同，但不加黄色底色。 */
+  writeTableCellPlain(
+    handle: SuperdocDocumentHandle,
+    input: SuperdocTableCellWriteInput,
+  ): Promise<SuperdocWriteResult>;
   /** 插入表格行，并将每个新单元格写入为黄色底色。 */
   insertTableRow(
+    handle: SuperdocDocumentHandle,
+    input: SuperdocTableRowInsertInput,
+  ): Promise<SuperdocWriteResult>;
+  /** 与 insertTableRow 相同，但不加黄色底色。 */
+  insertTableRowPlain(
     handle: SuperdocDocumentHandle,
     input: SuperdocTableRowInsertInput,
   ): Promise<SuperdocWriteResult>;
@@ -462,6 +482,7 @@ export function createSuperdocApi(
   async function replaceText(
     handle: SuperdocDocumentHandle,
     input: SuperdocTextReplacementInput,
+    highlight = true,
   ): Promise<SuperdocWriteResult> {
     if (!input.find) {
       throw new Error('待替换文本不能为空。');
@@ -471,7 +492,7 @@ export function createSuperdocApi(
     }
 
     return enqueue(async () => {
-      const document = writableDocument(handle, ['replace', 'formatShading']);
+      const document = writableDocument(handle, highlight ? ['replace', 'formatShading'] : ['replace']);
       const before = await document.blocks.list({ includeText: true });
       const match = requireUniqueTextTarget(before.blocks, input.find);
       const target = selectionTarget(match.blockId, match.start, match.end);
@@ -487,20 +508,24 @@ export function createSuperdocApi(
         expectedRevision: before.revision,
       } as ReplaceParams);
       requireSuccessfulReceipt(replaceReceipt, '文本替换');
-      const afterReplace = await document.blocks.list({ includeText: true });
-      const shadingReceipt = await document.format.shading({
-        target: replacementTarget,
-        // 文本背景必须写入 fill；color 只会生成前景颜色，Word 中看不到底色。
-        value: { fill: WRITTEN_DATA_COLOR },
-        changeMode: 'direct',
-        expectedRevision: afterReplace.revision,
-      } as FormatShadingParams);
-      requireSuccessfulReceipt(shadingReceipt, '文本黄色底色设置');
+      const receipts: unknown[] = [replaceReceipt];
+      if (highlight) {
+        const afterReplace = await document.blocks.list({ includeText: true });
+        const shadingReceipt = await document.format.shading({
+          target: replacementTarget,
+          // 文本背景必须写入 fill；color 只会生成前景颜色，Word 中看不到底色。
+          value: { fill: WRITTEN_DATA_COLOR },
+          changeMode: 'direct',
+          expectedRevision: afterReplace.revision,
+        } as FormatShadingParams);
+        requireSuccessfulReceipt(shadingReceipt, '文本黄色底色设置');
+        receipts.push(shadingReceipt);
+      }
 
       return {
         operation: 'replaceText',
         target: { blockId: match.blockId, start: match.start, end: match.end },
-        receipts: [replaceReceipt, shadingReceipt],
+        receipts,
       };
     });
   }
@@ -509,6 +534,7 @@ export function createSuperdocApi(
   async function writeTableCell(
     handle: SuperdocDocumentHandle,
     input: SuperdocTableCellWriteInput,
+    highlight = true,
   ): Promise<SuperdocWriteResult> {
     if (!input.text) {
       throw new Error('表格单元格写入文本不能为空。');
@@ -523,11 +549,9 @@ export function createSuperdocApi(
     }
 
     return enqueue(async () => {
-      const document = writableDocument(handle, [
-        'tableGetCells',
-        'tableSetCellText',
-        'tableSetShading',
-      ]);
+      const document = writableDocument(handle, highlight
+        ? ['tableGetCells', 'tableSetCellText', 'tableSetShading']
+        : ['tableGetCells', 'tableSetCellText']);
       const before = await document.blocks.list({ includeText: true });
       let cellNodeId = input.cellNodeId;
       let textTarget: TableCellTextParams;
@@ -566,19 +590,23 @@ export function createSuperdocApi(
 
       const textReceipt = await document.tables.setCellText(textTarget);
       requireSuccessfulReceipt(textReceipt, '表格单元格文本写入');
-      const afterText = await document.blocks.list({ includeText: true });
-      const shadingReceipt = await document.tables.setShading({
-        target: { kind: 'block', nodeType: 'tableCell', nodeId: cellNodeId },
-        color: WRITTEN_DATA_COLOR,
-        changeMode: 'direct',
-        expectedRevision: afterText.revision,
-      } as TableShadingParams);
-      requireSuccessfulReceipt(shadingReceipt, '表格单元格黄色底色设置');
+      const receipts: unknown[] = [textReceipt];
+      if (highlight) {
+        const afterText = await document.blocks.list({ includeText: true });
+        const shadingReceipt = await document.tables.setShading({
+          target: { kind: 'block', nodeType: 'tableCell', nodeId: cellNodeId },
+          color: WRITTEN_DATA_COLOR,
+          changeMode: 'direct',
+          expectedRevision: afterText.revision,
+        } as TableShadingParams);
+        requireSuccessfulReceipt(shadingReceipt, '表格单元格黄色底色设置');
+        receipts.push(shadingReceipt);
+      }
 
       return {
         operation: 'writeTableCell',
         target: { cellNodeId },
-        receipts: [textReceipt, shadingReceipt],
+        receipts,
       };
     });
   }
@@ -587,6 +615,7 @@ export function createSuperdocApi(
   async function insertParagraphAfter(
     handle: SuperdocDocumentHandle,
     input: SuperdocParagraphInsertInput,
+    highlight = true,
   ): Promise<SuperdocWriteResult> {
     if (!input.anchorText) {
       throw new Error('段落插入锚点不能为空。');
@@ -596,7 +625,7 @@ export function createSuperdocApi(
     }
 
     return enqueue(async () => {
-      const document = writableDocument(handle, ['paragraph', 'formatShading']);
+      const document = writableDocument(handle, highlight ? ['paragraph', 'formatShading'] : ['paragraph']);
       const before = await document.blocks.list({ includeText: true });
       const anchor = requireUniqueTextTarget(before.blocks, input.anchorText);
       const createReceipt = await document.create.paragraph({
@@ -615,19 +644,23 @@ export function createSuperdocApi(
       requireSuccessfulReceipt(createReceipt, '段落插入');
 
       const paragraphNodeId = createReceipt.paragraph.nodeId;
-      const afterCreate = await document.blocks.list({ includeText: true });
-      const shadingReceipt = await document.format.shading({
-        target: selectionTarget(
-          paragraphNodeId,
-          0,
-          input.text.length,
-        ),
-        // 文本背景必须写入 fill；color 只会生成前景颜色，Word 中看不到底色。
-        value: { fill: WRITTEN_DATA_COLOR },
-        changeMode: 'direct',
-        expectedRevision: afterCreate.revision,
-      } as FormatShadingParams);
-      requireSuccessfulReceipt(shadingReceipt, '插入段落黄色底色设置');
+      const receipts: unknown[] = [createReceipt];
+      if (highlight) {
+        const afterCreate = await document.blocks.list({ includeText: true });
+        const shadingReceipt = await document.format.shading({
+          target: selectionTarget(
+            paragraphNodeId,
+            0,
+            input.text.length,
+          ),
+          // 文本背景必须写入 fill；color 只会生成前景颜色，Word 中看不到底色。
+          value: { fill: WRITTEN_DATA_COLOR },
+          changeMode: 'direct',
+          expectedRevision: afterCreate.revision,
+        } as FormatShadingParams);
+        requireSuccessfulReceipt(shadingReceipt, '插入段落黄色底色设置');
+        receipts.push(shadingReceipt);
+      }
 
       return {
         operation: 'insertParagraph',
@@ -636,7 +669,7 @@ export function createSuperdocApi(
           anchorNodeType: anchor.nodeType,
           paragraphNodeId,
         },
-        receipts: [createReceipt, shadingReceipt],
+        receipts,
       };
     });
   }
@@ -645,6 +678,7 @@ export function createSuperdocApi(
   async function insertTableRow(
     handle: SuperdocDocumentHandle,
     input: SuperdocTableRowInsertInput,
+    highlight = true,
   ): Promise<SuperdocWriteResult> {
     if (!input.tableNodeId) {
       throw new Error('表格 nodeId 不能为空。');
@@ -654,13 +688,9 @@ export function createSuperdocApi(
     }
 
     return enqueue(async () => {
-      const document = writableDocument(handle, [
-        'tableGet',
-        'tableInsertRow',
-        'tableGetCells',
-        'tableSetCellText',
-        'tableSetShading',
-      ]);
+      const document = writableDocument(handle, highlight
+        ? ['tableGet', 'tableInsertRow', 'tableGetCells', 'tableSetCellText', 'tableSetShading']
+        : ['tableGet', 'tableInsertRow', 'tableGetCells', 'tableSetCellText']);
       const before = await document.blocks.list({ includeText: true });
       const table = (await document.tables.get({
         target: {
@@ -726,19 +756,21 @@ export function createSuperdocApi(
         requireSuccessfulReceipt(textReceipt, '新增表格单元格文本写入');
         receipts.push(textReceipt);
 
-        const afterText = await document.blocks.list({ includeText: true });
-        const shadingReceipt = await document.tables.setShading({
-          target: {
-            kind: 'block',
-            nodeType: 'tableCell',
-            nodeId: cell.nodeId,
-          },
-          color: WRITTEN_DATA_COLOR,
-          changeMode: 'direct',
-          expectedRevision: afterText.revision,
-        } as TableShadingParams);
-        requireSuccessfulReceipt(shadingReceipt, '新增表格单元格黄色底色设置');
-        receipts.push(shadingReceipt);
+        if (highlight) {
+          const afterText = await document.blocks.list({ includeText: true });
+          const shadingReceipt = await document.tables.setShading({
+            target: {
+              kind: 'block',
+              nodeType: 'tableCell',
+              nodeId: cell.nodeId,
+            },
+            color: WRITTEN_DATA_COLOR,
+            changeMode: 'direct',
+            expectedRevision: afterText.revision,
+          } as TableShadingParams);
+          requireSuccessfulReceipt(shadingReceipt, '新增表格单元格黄色底色设置');
+          receipts.push(shadingReceipt);
+        }
       }
 
       return {
@@ -800,9 +832,13 @@ export function createSuperdocApi(
     close,
     readBlocks,
     replaceText,
+    replaceTextPlain: (handle, input) => replaceText(handle, input, false),
     insertParagraphAfter,
+    insertParagraphAfterPlain: (handle, input) => insertParagraphAfter(handle, input, false),
     writeTableCell,
+    writeTableCellPlain: (handle, input) => writeTableCell(handle, input, false),
     insertTableRow,
+    insertTableRowPlain: (handle, input) => insertTableRow(handle, input, false),
     save,
     dispose,
   };

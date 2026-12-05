@@ -59,7 +59,7 @@ defineProps<{
 
 const labels = {
   chatInputPlaceholder: '输入消息',
-  welcomeMessageText: '上传 PDF 或 DOCX 后会自动解析。',
+  welcomeMessageText: '上传 DOCX 后会自动解析。',
   chatDisclaimerText: 'AI 可能会出错，请核对重要信息。',
   modalHeaderTitle: '标书分析助手',
 } as unknown as Partial<CopilotChatLabels>;
@@ -616,6 +616,11 @@ async function pollStatus(currentTenderId: string, token: number): Promise<void>
       return;
     }
     if (status.status === 'attachments_ready') {
+      if (status.errorMessage?.includes('尚未绑定模板')) {
+        say('assistant', status.errorMessage);
+        settle(false);
+        return;
+      }
       if (runMode.value !== 'only' && attachmentHold < 2) {
         attachmentHold += 1;
         pollTimer = window.setTimeout(() => {
@@ -677,8 +682,8 @@ async function handleFileChange(event: Event): Promise<void> {
   }
 
   const lowerName = file.name.toLowerCase();
-  if (!lowerName.endsWith('.docx') && !lowerName.endsWith('.pdf')) {
-    const message = '请选择 .pdf 或 .docx 文件。';
+  if (!lowerName.endsWith('.docx')) {
+    const message = '请选择 .docx 文件。';
     uploadError.value = message;
     uploadActivity.value = {
       title: '上传招标书',
@@ -1277,7 +1282,7 @@ onBeforeUnmount(() => {
         <span class="status-dot is-ready" aria-hidden="true" />
         <div class="chat-pane-copy">
           <strong>标书分析助手</strong>
-          <span>上传 PDF / DOCX 后自动解析</span>
+          <span>上传 DOCX 后自动解析</span>
         </div>
       </div>
 
@@ -1293,7 +1298,7 @@ onBeforeUnmount(() => {
         <input
           ref="fileInput"
           type="file"
-          accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
           hidden
           @change="handleFileChange"
         />

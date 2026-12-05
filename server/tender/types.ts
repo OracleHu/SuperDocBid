@@ -256,6 +256,8 @@ export interface TenderSpecJson {
   exportBatch?: ExportBatch;
   /** 步骤七各份应答书。页码和检查结果按份存放，不写回章节草稿。 */
   deliverables?: BidDeliverable[];
+  /** 有分册因未绑定模板被跳过时，项目不标完成，并记下已导出与跳过的名单。 */
+  exportHold?: ExportHold;
 }
 
 export type AttachmentStatus = 'ready' | 'missing' | 'needs_check' | 'failed';
@@ -287,9 +289,88 @@ export type DeliverableTabStatus =
   | 'ready'
   | 'refreshing'
   | 'needs_check'
+  | 'awaiting_custom_template'
   | 'passed'
   | 'warning'
   | 'failed';
+
+export type TemplateSourceType =
+  | 'tender_extracted'
+  | 'system_preset'
+  | 'custom_uploaded'
+  | 'custom_configured';
+
+export type FormatPolicy = 'tender_or_preset' | 'custom_required';
+
+export type TemplateFillType = '填空' | '整段' | '二选一' | '单元格' | '加行';
+
+export type TemplateFailureCode =
+  | 'TEMPLATE_UNREADABLE'
+  | 'REQUIRED_SLOT_MISSING'
+  | 'DELIVERABLE_CROSS_CONTAMINATION'
+  | 'DOC_VERSION_CONFLICT';
+
+export interface TenderFormatFacts {
+  hasSubmissionSpec: boolean;
+  hasRequiredTables: boolean;
+  hasValidFormatDocx: boolean;
+}
+
+export interface FixedTableSpec {
+  tableId: string;
+  title: string;
+  columns: string[];
+}
+
+export interface TemplateSlotBinding {
+  slotKey: string;
+  targetType: 'bookmark' | 'placeholder' | 'table_cell' | 'table_rows' | 'choice_group';
+  targetLocator: string;
+  fillType: TemplateFillType;
+  required: boolean;
+  readOnly?: boolean;
+  tailFallback?: boolean;
+  mappedSectionId?: string;
+  mappedTableId?: string;
+  status: 'ready' | 'pending_confirmation';
+  options?: [string, string];
+  /** 未指定时不得默认选第一项。 */
+  selectedIndex?: number;
+}
+
+export interface TemplateSpec {
+  templateVersion: number;
+  sourceType: TemplateSourceType;
+  baseTemplateObjectKey?: string;
+  bodyStartPdfPage: number;
+  sectionBlockMap: Record<string, string>;
+  requiredTables: FixedTableSpec[];
+  slots: TemplateSlotBinding[];
+  requiresFormatCompliance?: boolean;
+}
+
+export interface FormatSegment {
+  id: string;
+  volumeCode?: string;
+  volumeTitle?: string;
+  suggestedVolumeType?: string;
+}
+
+export interface TemplateFailureRecord {
+  code: TemplateFailureCode;
+  message: string;
+  occurredAt: string;
+  failedTemplateSpec?: TemplateSpec;
+  failedDocxObjectKey?: string;
+  failedDocVersion?: number;
+}
+
+export interface ExportHold {
+  exportedIds: string[];
+  skippedIds: string[];
+  skippedTitles: string[];
+  resumeStatus: 'attachments_ready' | 'sections_drafted';
+}
 
 export type DeliverableVolumeType = 'technical' | 'commercial' | 'price' | 'other';
 
@@ -326,6 +407,19 @@ export interface BidDeliverable {
   docxObjectKey: string | null;
   sectionPages: Record<string, number>;
   checkReport: DeliverableCheckReport | null;
+  templateSpec?: TemplateSpec | null;
+  previousTemplateSpec?: TemplateSpec | null;
+  templateReady?: boolean;
+  formatPolicy?: FormatPolicy;
+  formatFacts?: TenderFormatFacts;
+  tailOrderConfirmed?: boolean;
+  lastFailure?: TemplateFailureRecord | null;
+  lastError?: string;
+  pendingSegments?: FormatSegment[];
+  previousDocVersion?: number;
+  previousDocxObjectKey?: string | null;
+  leafSectionIds?: string[];
+  attachmentBindings?: string[];
 }
 
 export interface ExportBatch {
