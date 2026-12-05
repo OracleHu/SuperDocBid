@@ -13,6 +13,7 @@ import {
   type FailureNotice,
 } from '../../shared/failure-notices';
 import { clipModelError, parseModelJson, sanitizeModelText } from '../../shared/model-messages';
+import { initDeliverableTemplates } from './deliverable-template';
 import type { TenderEnv } from './env';
 import { isTableFragment } from './extract-requirements-step';
 import type { ProjectStore } from './db';
@@ -281,11 +282,23 @@ export async function applyOutlineChoice(
   const nextSpec = { ...spec, bidOutline: outline, attachmentRefs: attachments };
   const reviewItems = collectOutlineIssues(nextSpec);
   if (reviewItems.length === 0) {
+    const templates = initDeliverableTemplates({
+      projectId: input.tenderId,
+      outline,
+      existing: spec.deliverables ?? [],
+      segments: [],
+      formatFacts: {
+        hasSubmissionSpec: Boolean(spec.formatSpec.copies || spec.formatSpec.binding || spec.formatSpec.seal || spec.formatSpec.notes.length),
+        hasRequiredTables: (spec.formatSpec.requiredTables ?? []).length > 0,
+        hasValidFormatDocx: false,
+      },
+    });
     const saved = await deps.projects.confirmOutline({
       tenderId: input.tenderId,
       workflowRunId: input.workflowRunId,
       bidOutline: outline,
       reviewerId: 'chat',
+      deliverables: templates.deliverables,
     });
     return saved
       ? { tenderId: input.tenderId, workflowRunId: input.workflowRunId, status: 'outline_confirmed' }

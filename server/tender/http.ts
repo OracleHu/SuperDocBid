@@ -12,6 +12,7 @@ import type { DeviationResume } from './deviation-review-step';
 import { collectOutlineIssues, type OutlineChoice } from './outline-step';
 import { acceptUploadedAttachment } from './assemble-attachments-step';
 import type { TenderRuntime } from './runtime';
+import { bindCustomUploadedTemplate, slotsFromTemplateXml } from './deliverable-template';
 import { acceptTenderUpload } from './upload-service';
 import { getTenderRuntime } from './runtime';
 import { TenderHttpError, type DeviationMatrix } from './types';
@@ -185,7 +186,7 @@ export function createTenderRouter(): Router {
     try {
       const file = request.file;
       if (!file) {
-        throw new TenderHttpError('请上传 .pdf 或 .docx 文件。', 400, 'MISSING_FILE');
+        throw new TenderHttpError('请上传 .docx 文件。', 400, 'MISSING_FILE');
       }
       const runtime = getTenderRuntime();
       const result = await acceptTenderUpload(
@@ -652,6 +653,57 @@ export function createTenderRouter(): Router {
         workflowRunId: project.workflowRunId,
         status: 'completed',
         updatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.post('/:tenderId/deliverables/:deliverableId/template', upload.single('file'), async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const deliverableId = String(request.params.deliverableId ?? '');
+      const file = request.file;
+      if (!file || !file.originalname.toLowerCase().endsWith('.docx')) {
+        throw new TenderHttpError('请上传 .docx 母版。', 400, 'INVALID_FILE');
+      }
+      const project = await runtime.projects.get(tenderId);
+      const current = project?.tenderSpecJson.deliverables?.find((item) => item.deliverableId === deliverableId);
+      if (!project || !current) {
+        throw new TenderHttpError('没有找到这一份应答书。', 404, 'DELIVERABLE_NOT_FOUND');
+      }
+      const version = (current.templateSpec?.templateVersion ?? 0) + 1;
+      const objectKey = `tenders/${tenderId}/templates/${deliverableId}/custom_v${version}.docx`;
+      await runtime.storage.putObject(
+        objectKey,
+        file.buffer,
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      );
+      const JSZip = (await import('jszip')).default;
+      const xml = await JSZip.loadAsync(file.buffer).then((zip) => zip.file('word/document.xml')?.async('string') ?? '');
+      const bound = bindCustomUploadedTemplate(current, {
+        templateVersion: version,
+        sourceType: 'custom_uploaded',
+        baseTemplateObjectKey: objectKey,
+        bodyStartPdfPage: current.bodyStartPdfPage || 1,
+        sectionBlockMap: current.templateSpec?.sectionBlockMap ?? {},
+        requiredTables: current.templateSpec?.requiredTables ?? [],
+        slots: slotsFromTemplateXml(xml),
+        requiresFormatCompliance: false,
+      });
+      const deliverables = (project.tenderSpecJson.deliverables ?? []).map((item) => (
+        item.deliverableId === deliverableId ? bound : item
+      ));
+      const saved = await runtime.projects.replaceDeliverables(tenderId, deliverables);
+      if (!saved) {
+        throw new TenderHttpError('母版已上传，但分册记录没有写上。', 500, 'TEMPLATE_SAVE_FAILED');
+      }
+      response.status(201).json({
+        deliverableId,
+        templateReady: bound.templateReady === true,
+        objectKey,
+        message: bound.lastError,
       });
     } catch (error) {
       sendError(response, error);

@@ -104,6 +104,9 @@ test('batch export completes with warnings and does not rewrite the draft', asyn
         async markExportFailed() {
           row = { ...row, parseStatus: 'export_failed' };
         },
+        async holdBatchExport() {
+          return false;
+        },
         async saveDeliverables() {
           return false;
         },
@@ -185,6 +188,9 @@ test('a single document check does not render again', async () => {
         },
         async markExportFailed() {
           return undefined;
+        },
+        async holdBatchExport() {
+          return false;
         },
         async saveDeliverables(update) {
           row.tenderSpecJson.deliverables = update.deliverables;

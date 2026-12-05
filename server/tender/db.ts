@@ -15,6 +15,11 @@ import {
   type DeliverableIsolation,
   type DeliverableTabStatus,
   type DeliverableVolumeType,
+  type ExportHold,
+  type FormatSegment,
+  type TemplateFailureRecord,
+  type TemplateSpec,
+  type TenderFormatFacts,
   type ExportBatch,
   type ClassifiedNote,
   type ContentRole,
@@ -152,6 +157,7 @@ function asSpec(value: unknown): TenderSpecJson {
     activeDeliverableId: typeof record.activeDeliverableId === 'string' ? record.activeDeliverableId : undefined,
     exportBatch: asExportBatch(record.exportBatch),
     deliverables: asDeliverables(record.deliverables),
+    exportHold: asExportHold(record.exportHold),
   };
 }
 
@@ -213,7 +219,7 @@ function asAttachmentAssembly(value: unknown): AttachmentAssemblySummary | undef
 }
 
 const DELIVERABLE_STATUSES: readonly DeliverableTabStatus[] = [
-  'draft', 'rendering', 'ready', 'refreshing', 'needs_check', 'passed', 'warning', 'failed',
+  'draft', 'rendering', 'ready', 'refreshing', 'needs_check', 'awaiting_custom_template', 'passed', 'warning', 'failed',
 ];
 const VOLUME_TYPES: readonly DeliverableVolumeType[] = ['technical', 'commercial', 'price', 'other'];
 
@@ -243,7 +249,7 @@ function asDeliverable(value: unknown): BidDeliverable | undefined {
   const isolation = asRecord(record?.isolationScope);
   const status = oneOf(record?.tabStatus, DELIVERABLE_STATUSES);
   const volumeType = oneOf(record?.volumeType, VOLUME_TYPES);
-  if (!record || typeof record.deliverableId !== 'string' || !status || !volumeType || !isolation) {
+  if (!record || typeof record.deliverableId !== 'string' || !status || !volumeType) {
     return undefined;
   }
   const sectionPages: Record<string, number> = {};
@@ -259,8 +265,8 @@ function asDeliverable(value: unknown): BidDeliverable | undefined {
     packageCode: typeof record.packageCode === 'string' ? record.packageCode : '',
     volumeType,
     isolationScope: {
-      allowedSectionIds: asArray(isolation.allowedSectionIds, (item) => (typeof item === 'string' ? item : undefined)),
-      forbiddenKeywords: asArray(isolation.forbiddenKeywords, (item) => (typeof item === 'string' ? item : undefined)),
+      allowedSectionIds: asArray(isolation?.allowedSectionIds, (item) => (typeof item === 'string' ? item : undefined)),
+      forbiddenKeywords: asArray(isolation?.forbiddenKeywords, (item) => (typeof item === 'string' ? item : undefined)),
     } satisfies DeliverableIsolation,
     bodyStartPdfPage: typeof record.bodyStartPdfPage === 'number' ? record.bodyStartPdfPage : 1,
     docVersion: typeof record.docVersion === 'number' ? record.docVersion : 0,
@@ -268,7 +274,175 @@ function asDeliverable(value: unknown): BidDeliverable | undefined {
     docxObjectKey: typeof record.docxObjectKey === 'string' ? record.docxObjectKey : null,
     sectionPages,
     checkReport: asCheckReport(record.checkReport),
+    templateSpec: asTemplateSpec(record.templateSpec),
+    previousTemplateSpec: asTemplateSpec(record.previousTemplateSpec),
+    templateReady: typeof record.templateReady === 'boolean' ? record.templateReady : undefined,
+    formatPolicy: record.formatPolicy === 'tender_or_preset' || record.formatPolicy === 'custom_required'
+      ? record.formatPolicy
+      : undefined,
+    formatFacts: asFormatFacts(record.formatFacts),
+    tailOrderConfirmed: record.tailOrderConfirmed === true ? true : undefined,
+    lastFailure: asTemplateFailure(record.lastFailure),
+    lastError: typeof record.lastError === 'string' ? record.lastError : undefined,
+    pendingSegments: asFormatSegments(record.pendingSegments),
+    previousDocVersion: typeof record.previousDocVersion === 'number' ? record.previousDocVersion : undefined,
+    previousDocxObjectKey: typeof record.previousDocxObjectKey === 'string' ? record.previousDocxObjectKey : undefined,
+    leafSectionIds: Array.isArray(record.leafSectionIds)
+      ? record.leafSectionIds.filter((item): item is string => typeof item === 'string')
+      : undefined,
+    attachmentBindings: Array.isArray(record.attachmentBindings)
+      ? record.attachmentBindings.filter((item): item is string => typeof item === 'string')
+      : undefined,
   };
+}
+
+function asExportHold(value: unknown): ExportHold | undefined {
+  const record = asRecord(value);
+  if (!record) {
+    return undefined;
+  }
+  const resumeStatus = record.resumeStatus === 'attachments_ready' || record.resumeStatus === 'sections_drafted'
+    ? record.resumeStatus
+    : undefined;
+  if (!resumeStatus) {
+    return undefined;
+  }
+  const strings = (item: unknown): string[] => Array.isArray(item)
+    ? item.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  return {
+    exportedIds: strings(record.exportedIds),
+    skippedIds: strings(record.skippedIds),
+    skippedTitles: strings(record.skippedTitles),
+    resumeStatus,
+  };
+}
+
+function asFormatFacts(value: unknown): TenderFormatFacts | undefined {
+  const record = asRecord(value);
+  if (!record) {
+    return undefined;
+  }
+  return {
+    hasSubmissionSpec: record.hasSubmissionSpec === true,
+    hasRequiredTables: record.hasRequiredTables === true,
+    hasValidFormatDocx: record.hasValidFormatDocx === true,
+  };
+}
+
+function asFormatSegments(value: unknown): FormatSegment[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  return value.flatMap((item) => {
+    const record = asRecord(item);
+    if (!record || typeof record.id !== 'string') {
+      return [];
+    }
+    return [{
+      id: record.id,
+      volumeCode: typeof record.volumeCode === 'string' ? record.volumeCode : undefined,
+      volumeTitle: typeof record.volumeTitle === 'string' ? record.volumeTitle : undefined,
+      suggestedVolumeType: typeof record.suggestedVolumeType === 'string' ? record.suggestedVolumeType : undefined,
+    }];
+  });
+}
+
+function asTemplateFailure(value: unknown): TemplateFailureRecord | null {
+  const record = asRecord(value);
+  if (!record || typeof record.code !== 'string' || typeof record.message !== 'string') {
+    return null;
+  }
+  return {
+    code: record.code as TemplateFailureRecord['code'],
+    message: record.message,
+    occurredAt: typeof record.occurredAt === 'string' ? record.occurredAt : '',
+    failedDocxObjectKey: typeof record.failedDocxObjectKey === 'string' ? record.failedDocxObjectKey : undefined,
+    failedDocVersion: typeof record.failedDocVersion === 'number' ? record.failedDocVersion : undefined,
+  };
+}
+
+function asTemplateSpec(value: unknown): TemplateSpec | null {
+  const record = asRecord(value);
+  if (!record || typeof record.templateVersion !== 'number' || typeof record.sourceType !== 'string') {
+    return null;
+  }
+  const policy = record.sourceType;
+  if (policy !== 'tender_extracted' && policy !== 'system_preset' && policy !== 'custom_uploaded' && policy !== 'custom_configured') {
+    return null;
+  }
+  return {
+    templateVersion: record.templateVersion,
+    sourceType: policy,
+    baseTemplateObjectKey: typeof record.baseTemplateObjectKey === 'string' ? record.baseTemplateObjectKey : undefined,
+    bodyStartPdfPage: typeof record.bodyStartPdfPage === 'number' ? record.bodyStartPdfPage : 1,
+    sectionBlockMap: asStringMap(record.sectionBlockMap),
+    requiredTables: asFixedTables(record.requiredTables),
+    slots: asTemplateSlots(record.slots),
+    requiresFormatCompliance: record.requiresFormatCompliance === true ? true : undefined,
+  };
+}
+
+function asFixedTables(value: unknown): TemplateSpec['requiredTables'] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => {
+    const record = asRecord(item);
+    if (!record || typeof record.tableId !== 'string' || typeof record.title !== 'string') {
+      return [];
+    }
+    return [{
+      tableId: record.tableId,
+      title: record.title,
+      columns: Array.isArray(record.columns) ? record.columns.filter((entry): entry is string => typeof entry === 'string') : [],
+    }];
+  });
+}
+
+function asTemplateSlots(value: unknown): TemplateSpec['slots'] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item) => {
+    const record = asRecord(item);
+    if (!record || typeof record.slotKey !== 'string' || typeof record.fillType !== 'string') {
+      return [];
+    }
+    const fillType = record.fillType;
+    if (fillType !== '填空' && fillType !== '整段' && fillType !== '二选一' && fillType !== '单元格' && fillType !== '加行') {
+      return [];
+    }
+    const targetType = record.targetType === 'bookmark' || record.targetType === 'placeholder' || record.targetType === 'table_cell' || record.targetType === 'table_rows' || record.targetType === 'choice_group'
+      ? record.targetType
+      : 'placeholder';
+    return [{
+      slotKey: record.slotKey,
+      targetType,
+      targetLocator: typeof record.targetLocator === 'string' ? record.targetLocator : record.slotKey,
+      fillType,
+      required: record.required === true,
+      readOnly: record.readOnly === true ? true : undefined,
+      tailFallback: record.tailFallback === true ? true : undefined,
+      mappedSectionId: typeof record.mappedSectionId === 'string' ? record.mappedSectionId : undefined,
+      status: record.status === 'ready' ? 'ready' as const : 'pending_confirmation' as const,
+      selectedIndex: record.selectedIndex === 0 || record.selectedIndex === 1 ? record.selectedIndex : undefined,
+    }];
+  });
+}
+
+function asStringMap(value: unknown): Record<string, string> {
+  const record = asRecord(value);
+  if (!record) {
+    return {};
+  }
+  const mapped: Record<string, string> = {};
+  for (const [key, item] of Object.entries(record)) {
+    if (typeof item === 'string') {
+      mapped[key] = item;
+    }
+  }
+  return mapped;
 }
 
 function asCheckReport(value: unknown): DeliverableCheckReport | null {
@@ -1174,6 +1348,7 @@ export class ProjectStore {
     workflowRunId: string;
     bidOutline: OutlineNode[];
     reviewerId: string;
+    deliverables?: BidDeliverable[];
   }): Promise<boolean> {
     const result = await this.pool.query(
       `UPDATE ${this.table()}
@@ -1184,13 +1359,19 @@ export class ProjectStore {
              'bidOutline', $2::jsonb,
              'outlineConfirmedBy', $3::text,
              'outlineConfirmedAt', to_jsonb(now())
-           ),
+           ) || CASE WHEN $5::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('deliverables', $5::jsonb) END,
            run_progress_json = NULL,
            updated_at = now()
        WHERE id = $1
          AND workflow_run_id = $4
          AND parse_status = 'awaiting_outline_review'`,
-      [update.tenderId, JSON.stringify(update.bidOutline), update.reviewerId, update.workflowRunId],
+      [
+        update.tenderId,
+        JSON.stringify(update.bidOutline),
+        update.reviewerId,
+        update.workflowRunId,
+        update.deliverables ? JSON.stringify(update.deliverables) : null,
+      ],
     );
     return (result.rowCount ?? 0) > 0;
   }
@@ -1377,6 +1558,53 @@ export class ProjectStore {
         update.activeDeliverableId,
         JSON.stringify(update.exportBatch),
         JSON.stringify(update.deliverables),
+      ],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async replaceDeliverables(tenderId: string, deliverables: BidDeliverable[]): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET tender_spec_json = COALESCE(tender_spec_json, '{}'::jsonb) || jsonb_build_object(
+             'deliverables', $2::jsonb
+           ),
+           updated_at = now()
+       WHERE id = $1`,
+      [tenderId, JSON.stringify(deliverables)],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /** 有分册因未绑定模板被跳过时，写回已导出的指针，并把项目退回导出前可再次发起的状态。 */
+  async holdBatchExport(update: {
+    tenderId: string;
+    workflowRunId: string;
+    deliverables: BidDeliverable[];
+    exportHold: ExportHold;
+    errorMessage: string;
+  }): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET parse_status = $3,
+           error_code = 'TEMPLATE_NOT_READY',
+           error_message = $4,
+           tender_spec_json = COALESCE(tender_spec_json, '{}'::jsonb) || jsonb_build_object(
+             'deliverables', $5::jsonb,
+             'exportHold', $6::jsonb
+           ),
+           run_progress_json = NULL,
+           updated_at = now()
+       WHERE id = $1
+         AND workflow_run_id = $2
+         AND parse_status = 'exporting_bid'`,
+      [
+        update.tenderId,
+        update.workflowRunId,
+        update.exportHold.resumeStatus,
+        update.errorMessage,
+        JSON.stringify(update.deliverables),
+        JSON.stringify(update.exportHold),
       ],
     );
     return (result.rowCount ?? 0) > 0;
