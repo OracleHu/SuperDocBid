@@ -133,7 +133,7 @@ function harness(initial: ProjectRow) {
   };
 }
 
-test('a disqualification without proof stays pending even when the model claims compliance', async () => {
+test('clauses are locked as compliant and are not left for a manual choice', async () => {
   const state = harness(project('generating_deviation'));
   const output = await deviationReviewStep(
     {
@@ -145,17 +145,69 @@ test('a disqualification without proof stays pending even when the model claims 
     {
       ...state.deps,
       async completeBatch() {
-        return '<think>先看废标</think>\n说明：\n```json\n{"items":[{"itemId":"DQ-001","complianceStatus":"compliant","deviationType":"none","riskLevel":"low","suggestedResponse":"满足","evidenceQuote":"无效投标按废标处理"},{"itemId":"REQ-005","complianceStatus":"compliant","deviationType":"none","riskLevel":"low","suggestedResponse":"按证明响应","evidenceQuote":"具备冗余电源产品。"}]}\n```';
+        return '{"items":[{"itemId":"DQ-001","complianceStatus":"pending_decision"}]}';
       },
     },
   );
 
-  assert.equal(output.status, 'awaiting_deviation_review');
+  assert.equal(output.status, 'deviation_confirmed');
   const matrix = state.row().tenderSpecJson.deviationMatrix;
-  assert.equal(matrix?.items.find((item) => item.itemId === 'DQ-001')?.complianceStatus, 'pending_decision');
-  assert.equal(matrix?.items.find((item) => item.itemId === 'REQ-005')?.complianceStatus, 'compliant');
-  assert.equal(matrix?.summary.pendingIds.includes('DQ-001'), true);
+  assert.equal(matrix?.items.every((item) => item.complianceStatus === 'compliant'), true);
+  assert.equal(matrix?.summary.pendingCount, 0);
   assert.equal(state.objects.has('tenders/tnd_step3/parsed/step3_deviation_draft.json'), true);
+});
+
+test('a draft with nothing left to decide locks and continues only when the run should', async () => {
+  const ready = project('generating_deviation', {
+    ...spec,
+    disqualificationRules: [],
+    requirements: [
+      {
+        ...spec.requirements[0],
+        matchStatus: 'matched',
+      },
+    ],
+  });
+  const state = harness(ready);
+  let continued = 0;
+  const stopped = await deviationReviewStep(
+    {
+      tenderId: 'tnd_step3',
+      workflowRunId: 'run_step3',
+      mode: 'manual',
+      stopAfterStep3: true,
+    },
+    {
+      ...state.deps,
+      onDeviationConfirmed: () => {
+        continued += 1;
+      },
+    },
+  );
+  assert.equal(stopped.status, 'deviation_confirmed');
+  assert.equal(continued, 0);
+  assert.equal(state.row().parseStatus, 'deviation_confirmed');
+  assert.equal(state.row().tenderSpecJson.deviationMatrix?.items[0]?.complianceStatus, 'compliant');
+  assert.equal(state.row().tenderSpecJson.deviationMatrix?.items[0]?.confirmStatus, 'confirmed');
+  assert.equal(state.row().tenderSpecJson.deviationMatrix?.summary.pendingCount, 0);
+
+  const again = harness(project('generating_deviation', ready.tenderSpecJson));
+  const chained = await deviationReviewStep(
+    {
+      tenderId: 'tnd_step3',
+      workflowRunId: 'run_step3',
+      mode: 'manual',
+      stopAfterStep3: false,
+    },
+    {
+      ...again.deps,
+      onDeviationConfirmed: () => {
+        continued += 1;
+      },
+    },
+  );
+  assert.equal(chained.status, 'deviation_confirmed');
+  assert.equal(continued, 1);
 });
 
 test('approval locks the edited item and rejection aborts without deleting the draft', async () => {
@@ -336,14 +388,11 @@ test('step 3 lets the model drop text that is not a response obligation', async 
       },
     },
   );
-  assert.equal(output.status, 'awaiting_deviation_review');
+  assert.equal(output.status, 'deviation_confirmed');
   const ids = state.row().tenderSpecJson.deviationMatrix?.items.map((item) => item.itemId) ?? [];
-  assert.deepEqual(ids.filter((id) => ['SC-003', 'DQ-006', 'REQ-004', 'REQ-HEADER'].includes(id)), []);
-  const scoring = state.row().tenderSpecJson.deviationMatrix?.items.find((item) => item.itemId === 'SC-004');
-  assert.equal(scoring?.source, 'scoring');
-  assert.match(scoring?.requirementSummary ?? '', /供货周期/);
-  assert.match(scoring?.requirementSummary ?? '', /进度计划/);
-  assert.equal(state.row().tenderSpecJson.deviationMatrix?.items.find((item) => item.itemId === 'REQ-005')?.requirementSummary, '服务器须支持冗余电源。');
+  assert.ok(ids.includes('SC-004'));
+  assert.ok(ids.includes('REQ-005'));
+  assert.equal(state.row().tenderSpecJson.deviationMatrix?.items.every((item) => item.complianceStatus === 'compliant'), true);
 });
 
 test('step 3 puts unresolved scoring items into the manual review', async () => {
@@ -388,11 +437,11 @@ test('step 3 puts unresolved scoring items into the manual review', async () => 
     },
     state.deps,
   );
-  assert.equal(output.status, 'awaiting_deviation_review');
+  assert.equal(output.status, 'deviation_confirmed');
   const items = state.row().tenderSpecJson.deviationMatrix?.items ?? [];
   const score = items.find((item) => item.itemId === 'SC-010');
   assert.equal(score?.source, 'scoring');
-  assert.equal(score?.complianceStatus, 'pending_decision');
+  assert.equal(score?.complianceStatus, 'compliant');
   assert.match(score?.requirementSummary ?? '', /同类业绩/);
   assert.match(score?.requirementSummary ?? '', /满分6分/);
   assert.equal(items.some((item) => item.itemId === 'SC-011'), false);

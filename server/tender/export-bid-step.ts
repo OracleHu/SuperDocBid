@@ -7,6 +7,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { selectedSlotDrafts } from './content-slots';
 import type { TenderEnv } from './env';
 import type { ProjectStore } from './db';
 import {
@@ -116,12 +117,15 @@ export async function exportBidStep(input: ExportBidInput, deps: ExportBidDeps):
     const current = await deps.projects.get(input.tenderId);
     const spec = current?.tenderSpecJson ?? project.tenderSpecJson;
     const drafts = await deps.projects.listLatestDrafts(input.tenderId);
-    if (input.exportMode === 'batch_export' && drafts.length === 0) {
-      return await fail(deps, input, '没有可导出的章节正文。');
-    }
     const draftMap = new Map(drafts.map((item) => [item.sectionId, item.markdown]));
     for (const item of drafts) {
       draftMap.set(item.nodeId, item.markdown);
+    }
+    for (const [sectionId, markdown] of selectedSlotDrafts(spec.deliverables)) {
+      draftMap.set(sectionId, markdown);
+    }
+    if (input.exportMode === 'batch_export' && draftMap.size === 0) {
+      return await fail(deps, input, '没有可导出的章节正文。');
     }
     const plans = planDeliverables(spec.bidOutline ?? [], input.tenderId, draftMap, spec.deliverables ?? []);
     const selected = input.exportMode === 'batch_export'

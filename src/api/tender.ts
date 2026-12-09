@@ -45,6 +45,8 @@ export interface TenderParseStatus {
     | 'planning_bid_structure'
     | 'awaiting_outline_review'
     | 'outline_confirmed'
+    | 'awaiting_template_review'
+    | 'templates_ready'
     | 'outline_failed'
     | 'generating_sections'
     | 'sections_drafted'
@@ -73,6 +75,14 @@ export interface TenderParseStatus {
     negativeCount: number;
     pendingCount: number;
     pendingIds: string[];
+    itemTotal?: number;
+    items?: Array<{
+      itemId: string;
+      source: 'disqualification' | 'scoring' | 'requirement';
+      clauseRef: string;
+      complianceStatus: string;
+      requirementSummary: string;
+    }>;
     reviewItems?: Array<{
       itemId: string;
       source: 'disqualification' | 'scoring' | 'requirement';
@@ -81,6 +91,54 @@ export interface TenderParseStatus {
       companyCapabilitySummary: string;
       suggestedResponse: string;
       complianceStatus: string;
+    }>;
+  };
+  clauses?: {
+    requirements: Array<{
+      id: string;
+      summary: string;
+      category: string;
+      sectionTitle?: string;
+      sourceQuote?: string;
+      enabled?: boolean;
+    }>;
+    requirementTotal: number;
+    scoring: Array<{
+      id: string;
+      summary: string;
+      maxScore: number | null;
+      dimension?: string;
+      criteria?: string;
+      sectionTitle?: string;
+      sourceQuote?: string;
+      enabled?: boolean;
+    }>;
+    scoringTotal: number;
+    rules: Array<{
+      id: string;
+      summary: string;
+      severity?: string;
+      sectionTitle?: string;
+      sourceQuote?: string;
+      enabled?: boolean;
+    }>;
+    ruleTotal: number;
+    procedures: string[];
+    procedureTotal: number;
+    schedules: string[];
+    scheduleTotal: number;
+    pending: string[];
+    pendingTotal: number;
+    formatNotes: string[];
+    requiredTables: string[];
+    requiredTableDetails?: Array<{
+      tableId: string;
+      tableTitle: string;
+      tableType: string;
+      isMandatory: boolean;
+      columns: string[];
+      sourceEvidence?: string;
+      enabled?: boolean;
     }>;
   };
   outline?: {
@@ -94,6 +152,13 @@ export interface TenderParseStatus {
       title: string;
       detail: string;
       suggestion: string;
+    }>;
+    volumes?: Array<{
+      title: string;
+      packageCode: string;
+      volumeType: string;
+      leafCount: number;
+      leaves: string[];
     }>;
   };
   counts?: {
@@ -123,7 +188,22 @@ export interface TenderParseStatus {
     needsCheckCount: number;
     failedCount: number;
     missingTitles: string[];
+    items?: Array<{
+      refId: string;
+      title: string;
+      status: string;
+    }>;
   };
+  pendingSegments?: Array<{
+    id: string;
+    volumeTitle?: string;
+    volumeCode?: string;
+    deliverableId?: string;
+    objectKey?: string;
+    ignored?: boolean;
+  }>;
+  templates?: UploadedTemplateRecord[];
+  lastValidation?: DocxValidationReport;
   export?: {
     activeDeliverableId: string | null;
     batchId: string | null;
@@ -131,6 +211,11 @@ export interface TenderParseStatus {
     passedCount: number;
     warningCount: number;
     failedCount: number;
+    hold?: {
+      exportedIds: string[];
+      skippedIds: string[];
+      skippedTitles: string[];
+    } | null;
     deliverables: TenderDeliverable[];
   };
   updatedAt: string;
@@ -146,6 +231,29 @@ export interface TenderDeliverable {
   docxObjectKey: string | null;
   warningCount: number;
   errorCount: number;
+  templateReady?: boolean;
+  legacyWithoutMaster?: boolean;
+  hasMaster?: boolean;
+  prescribedTemplate?: boolean;
+  templateVersion?: number;
+  pendingCount?: number;
+  pendingTitles?: string[];
+  tailOrderConfirmed?: boolean;
+  lastError?: string | null;
+  choicePending?: number;
+  leafCount?: number;
+  skipped?: boolean;
+  contentSignature?: string;
+  contentSlots?: ContentSlotView[];
+}
+
+export interface ContentSlotView {
+  slotKey: string;
+  sectionId: string;
+  title: string;
+  status: 'empty' | 'choosing' | 'selected';
+  candidates: Array<{ candidateId: string; markdown: string }>;
+  selectedMarkdown?: string;
 }
 
 export interface DeviationDecisionResult {
@@ -154,6 +262,110 @@ export interface DeviationDecisionResult {
   status: TenderParseStatus['status'];
   errorMessage?: string;
   deviation?: TenderParseStatus['deviation'];
+}
+
+export interface UploadedTemplateRecord {
+  templateId: string;
+  name: string;
+  filename: string;
+  objectKey: string;
+  size: number;
+  uploadedAt: string;
+  updatedAt: string;
+}
+
+export type ValidationStatus = 'pass' | 'warning' | 'error';
+
+export interface TextValidationItem {
+  id: string;
+  kind: 'placeholder' | 'project_meta' | 'consistency' | 'disqualification' | 'requirement';
+  title: string;
+  status: ValidationStatus;
+  detail: string;
+  locateHint?: string;
+  sourceQuote?: string;
+}
+
+export interface ScoringValidationItem {
+  itemId: string;
+  item: string;
+  dimension: string;
+  maxScore: number | null;
+  criteria: string;
+  status: ValidationStatus;
+  inScoringTable: boolean;
+  scoringTablePageOk: boolean;
+  matchedSnippet?: string;
+  detail: string;
+  locateHint?: string;
+}
+
+export interface TableValidationItem {
+  id: string;
+  tableTitle: string;
+  tableType: string;
+  isMandatory: boolean;
+  found: boolean;
+  status: ValidationStatus;
+  matchedTableTitle?: string;
+  rowCount: number;
+  columnCount: number;
+  missingColumns: string[];
+  emptyCellCount: number;
+  placeholderCount: number;
+  detail: string;
+  locateHint?: string;
+}
+
+export interface DocxValidationReport {
+  checkedAt: string;
+  filename: string;
+  usedAi: boolean;
+  summary: {
+    passed: boolean;
+    errorCount: number;
+    warningCount: number;
+    passCount: number;
+    paragraphCount: number;
+    tableCount: number;
+    scoringCovered: number;
+    scoringTotal: number;
+    requiredTableMatched: number;
+    requiredTableTotal: number;
+  };
+  textChecks: TextValidationItem[];
+  scoringChecks: ScoringValidationItem[];
+  tableChecks: TableValidationItem[];
+}
+
+export interface KnowledgeDataset {
+  id: string;
+  name: string;
+  description?: string;
+  domains: string[];
+}
+
+export interface KnowledgeHit {
+  datasetId: string;
+  datasetName: string;
+  chunkId: string;
+  score: number;
+  quote: string;
+  imageId?: string;
+}
+
+export interface KnowledgeSearchResult {
+  configured: boolean;
+  datasets: KnowledgeDataset[];
+  hits: KnowledgeHit[];
+  message?: string;
+}
+
+export interface AssistDraftResult {
+  suggestion: string;
+  references: Array<{ datasetName: string; quote: string; score: number }>;
+  usedModel: boolean;
+  notice?: string;
 }
 
 async function readError(response: Response): Promise<string> {
@@ -221,6 +433,27 @@ function readXhrError(xhr: XMLHttpRequest): string {
     // 非 JSON 响应时使用 HTTP 状态。
   }
   return `请求失败（HTTP ${xhr.status}）`;
+}
+
+export async function getLatestTender(): Promise<{
+  tenderId: string;
+  filename: string;
+  status: string;
+  updatedAt: string;
+} | null> {
+  const response = await fetch('/api/tenders/latest');
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as {
+    tenderId: string;
+    filename: string;
+    status: string;
+    updatedAt: string;
+  };
 }
 
 export async function getTenderParseStatus(tenderId: string): Promise<TenderParseStatus> {
@@ -295,6 +528,147 @@ export async function startBidExport(
     throw new Error(await readError(response));
   }
   return (await response.json()) as { tenderId: string; workflowRunId: string; status: 'exporting_bid' | 'completed' };
+}
+
+export async function fetchOriginalDocx(tenderId: string): Promise<Blob> {
+  const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/original`);
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return response.blob();
+}
+
+export async function generateSlotCandidates(
+  tenderId: string,
+  deliverableId: string,
+  slotKey: string,
+): Promise<void> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/deliverables/${encodeURIComponent(deliverableId)}/slots/${encodeURIComponent(slotKey)}/candidates`,
+    { method: 'POST' },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+}
+
+export async function selectSlotCandidate(
+  tenderId: string,
+  deliverableId: string,
+  slotKey: string,
+  candidateId: string,
+): Promise<void> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/deliverables/${encodeURIComponent(deliverableId)}/slots/${encodeURIComponent(slotKey)}/selection`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidateId }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+}
+
+export async function saveSlotText(
+  tenderId: string,
+  deliverableId: string,
+  slotKey: string,
+  markdown: string,
+): Promise<void> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/deliverables/${encodeURIComponent(deliverableId)}/slots/${encodeURIComponent(slotKey)}/text`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ markdown }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+}
+
+export async function fetchMasterDocx(tenderId: string, deliverableId: string): Promise<Blob> {
+  const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/deliverables/${encodeURIComponent(deliverableId)}/template`);
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return response.blob();
+}
+
+export async function uploadDeliverableTemplate(
+  tenderId: string,
+  deliverableId: string,
+  file: File,
+): Promise<{ templateReady: boolean; message?: string }> {
+  const form = new FormData();
+  form.append('file', file);
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/deliverables/${encodeURIComponent(deliverableId)}/template`,
+    { method: 'POST', body: form },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as { templateReady: boolean; message?: string };
+}
+
+export async function uploadAttachmentImage(
+  tenderId: string,
+  refId: string,
+  file: File,
+): Promise<void> {
+  const form = new FormData();
+  form.append('file', file);
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/attachments/${encodeURIComponent(refId)}`,
+    { method: 'POST', body: form },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+}
+
+export async function classifyFormatSegment(
+  tenderId: string,
+  segmentId: string,
+  body: { deliverableId?: string; ignore?: boolean },
+): Promise<{ status: string }> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/segments/${encodeURIComponent(segmentId)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as { status: string };
+}
+
+export async function confirmTailOrder(tenderId: string, deliverableId: string): Promise<{ status: string }> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/deliverables/${encodeURIComponent(deliverableId)}/tail`,
+    { method: 'POST' },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as { status: string };
+}
+
+export async function fetchSegmentDocx(tenderId: string, segmentId: string): Promise<Blob> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/segments/${encodeURIComponent(segmentId)}/docx`,
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return response.blob();
 }
 
 export async function fetchDeliverableDocx(tenderId: string, deliverableId: string): Promise<Blob> {
@@ -436,4 +810,225 @@ export async function startTenderParse(
     objectKey: '',
     status: 'parsing',
   };
+}
+
+export async function uploadBidTemplate(
+  tenderId: string,
+  file: File,
+  name?: string,
+): Promise<{ tenderId: string; template: UploadedTemplateRecord; templates: UploadedTemplateRecord[] }> {
+  const form = new FormData();
+  form.append('file', file);
+  if (name && name.trim() !== '') {
+    form.append('name', name.trim());
+  }
+  const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/templates`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as {
+    tenderId: string;
+    template: UploadedTemplateRecord;
+    templates: UploadedTemplateRecord[];
+  };
+}
+
+export async function fetchBidTemplateDocx(tenderId: string, templateId: string): Promise<Blob> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/templates/${encodeURIComponent(templateId)}/docx`,
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return response.blob();
+}
+
+export async function saveBidTemplateDocx(
+  tenderId: string,
+  templateId: string,
+  blob: Blob,
+  filename: string,
+): Promise<{ tenderId: string; templateId: string; updatedAt: string; size: number }> {
+  const form = new FormData();
+  const safeName = filename.toLowerCase().endsWith('.docx') ? filename : `${filename}.docx`;
+  form.append('file', new File([blob], safeName, {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  }));
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/templates/${encodeURIComponent(templateId)}/docx`,
+    { method: 'PUT', body: form },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as {
+    tenderId: string;
+    templateId: string;
+    updatedAt: string;
+    size: number;
+  };
+}
+
+export async function deleteBidTemplate(
+  tenderId: string,
+  templateId: string,
+): Promise<{ tenderId: string; templates: UploadedTemplateRecord[] }> {
+  const response = await fetch(
+    `/api/tenders/${encodeURIComponent(tenderId)}/templates/${encodeURIComponent(templateId)}`,
+    { method: 'DELETE' },
+  );
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as { tenderId: string; templates: UploadedTemplateRecord[] };
+}
+
+export async function searchKnowledge(
+  query: string,
+  options: { tenderId?: string; datasetIds?: string[]; topK?: number } = {},
+): Promise<KnowledgeSearchResult> {
+  const url = options.tenderId
+    ? `/api/tenders/${encodeURIComponent(options.tenderId)}/knowledge/search`
+    : '/api/tenders/knowledge/search';
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      datasetIds: options.datasetIds,
+      topK: options.topK,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as KnowledgeSearchResult;
+}
+
+export function knowledgeImageUrl(imageId: string): string {
+  return `/api/tenders/knowledge/image/${encodeURIComponent(imageId)}`;
+}
+
+export async function generateAssist(options: {
+  tenderId?: string;
+  instruction: string;
+  selectedText?: string;
+  clauseText?: string;
+  useKnowledge?: boolean;
+}): Promise<AssistDraftResult> {
+  const url = options.tenderId
+    ? `/api/tenders/${encodeURIComponent(options.tenderId)}/assist/draft`
+    : '/api/tenders/assist/draft';
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      instruction: options.instruction,
+      selectedText: options.selectedText,
+      clauseText: options.clauseText,
+      useKnowledge: options.useKnowledge !== false,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as AssistDraftResult;
+}
+
+export async function updateTenderSpec(
+  tenderId: string,
+  payload: {
+    projectMeta?: {
+      projectName?: string | null;
+      tenderNo?: string | null;
+      bidDeadline?: string | null;
+    };
+    rules?: Array<{
+      id?: string;
+      summary: string;
+      severity?: string;
+      sectionTitle?: string;
+      sourceQuote?: string;
+      enabled?: boolean;
+    }>;
+    scoring?: Array<{
+      id?: string;
+      summary: string;
+      maxScore: number | null;
+      dimension?: string;
+      criteria?: string;
+      sectionTitle?: string;
+      sourceQuote?: string;
+      enabled?: boolean;
+    }>;
+    requirements?: Array<{
+      id?: string;
+      summary: string;
+      category?: string;
+      sectionTitle?: string;
+      sourceQuote?: string;
+      enabled?: boolean;
+    }>;
+    requiredTables?: Array<{
+      tableId?: string;
+      tableTitle: string;
+      tableType?: string;
+      isMandatory?: boolean;
+      columns?: string[];
+      sourceEvidence?: string;
+      enabled?: boolean;
+    }>;
+  },
+): Promise<{
+  tenderId: string;
+  tenderSummary: TenderParseStatus['tenderSummary'];
+  clauses: TenderParseStatus['clauses'];
+  counts: TenderParseStatus['counts'];
+}> {
+  const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/spec`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as {
+    tenderId: string;
+    tenderSummary: TenderParseStatus['tenderSummary'];
+    clauses: TenderParseStatus['clauses'];
+    counts: TenderParseStatus['counts'];
+  };
+}
+
+export async function validateBidDocx(
+  tenderId: string,
+  fileBlob: Blob | null,
+  filename: string,
+  options: { useAi?: boolean; templateId?: string } = {},
+): Promise<DocxValidationReport> {
+  const form = new FormData();
+  if (fileBlob) {
+    const safeName = filename.toLowerCase().endsWith('.docx') ? filename : `${filename}.docx`;
+    form.append('file', new File([fileBlob], safeName, {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    }));
+  }
+  if (options.templateId) {
+    form.append('templateId', options.templateId);
+  }
+  if (options.useAi) {
+    form.append('useAi', 'true');
+  }
+  const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/validate`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as DocxValidationReport;
 }

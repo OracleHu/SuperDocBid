@@ -206,6 +206,56 @@ test('模型多段输出只采用最后一段 JSON，并丢掉未知编号', asy
   assert.equal(issues.some((item) => item.itemId === 'SC-1' && item.kind === 'unmapped'), true);
 });
 
+test('模型把分册写成 directory、章节写成 children 时仍采用这些标题', async () => {
+  const ready = harness(spec());
+  const result = await bidOutlineStep(
+    { tenderId: 'tnd_outline', workflowRunId: 'run-1', mode: 'chained' },
+    {
+      env,
+      projects: ready.projects,
+      storage: { async putObject() {} },
+      ragflow: { async listDatasets() { return []; }, async retrieve() { return []; } },
+      completeOutline: async () => JSON.stringify({
+        structureMode: 'hybrid',
+        directory: [{
+          title: '第一卷 资格与商务文件',
+          children: [{ title: '供应商资格与财务审计报告', requirementIds: ['REQ-1'], scoringIds: ['SC-1'] }],
+        }],
+      }),
+    },
+  );
+  assert.equal(result.status, 'awaiting_outline_review');
+  const saved = JSON.stringify(ready.read().tenderSpecJson.bidOutline);
+  assert.match(saved, /第一卷 资格与商务文件/);
+  assert.match(saved, /供应商资格与财务审计报告/);
+  assert.match(saved, /REQ-1/);
+  assert.match(saved, /SC-1/);
+});
+
+test('模型没有给出可用章节时停止，不保存本地目录', async () => {
+  const ready = harness(spec());
+  let stored = false;
+  const result = await bidOutlineStep(
+    { tenderId: 'tnd_outline', workflowRunId: 'run-1', mode: 'chained' },
+    {
+      env,
+      projects: ready.projects,
+      storage: {
+        async putObject() {
+          stored = true;
+        },
+      },
+      ragflow: { async listDatasets() { return []; }, async retrieve() { return []; } },
+      completeOutline: async () => '{"structureMode":"hybrid","volumes":[{"title":"第二册","sections":[]}]}',
+    },
+  );
+  assert.equal(result.status, 'outline_failed');
+  assert.match(result.errorMessage ?? '', /没有可用的章节标题/);
+  assert.equal(ready.read().parseStatus, 'outline_failed');
+  assert.equal(ready.read().tenderSpecJson.bidOutline, undefined);
+  assert.equal(stored, false);
+});
+
 test('blank table rows are not listed as uncovered outline items', () => {
   const issues = collectOutlineIssues(spec({
     requirements: [

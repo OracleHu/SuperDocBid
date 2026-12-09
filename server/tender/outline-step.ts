@@ -27,29 +27,98 @@ import type {
   TenderSpecJson,
 } from './types';
 
-const SYSTEM_PROMPT = `你是投标文件目录规划专家。只返回 JSON，不要解释。
+const SYSTEM_PROMPT = `你是投标文件目录规划专家。只返回一个 JSON 对象，不要解释。
+结构是 {"structureMode":"hybrid","volumes":[{"title":"分册名称","sections":[{"title":"章节名称","requirementIds":[],"scoringIds":[]}]}]}。
 structureMode 只能是 strict_from_tender、ai_planned、hybrid。
+每个分册至少一个章节，title 必须是简短中文标题。
 只能使用输入里给出的 requirementId 和 scoringId，不要编造编号。`;
 
-const ModelSchema = z.object({
-  structureMode: z.enum(['strict_from_tender', 'ai_planned', 'hybrid']).optional(),
-  volumes: z
-    .array(
-      z.object({
-        title: z.string(),
-        sections: z
-          .array(
-            z.object({
-              title: z.string(),
-              requirementIds: z.array(z.string()).optional(),
-              scoringIds: z.array(z.string()).optional(),
-            }),
-          )
-          .optional(),
-      }),
-    )
-    .optional(),
-});
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const items = value.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+  return items.length > 0 ? items : undefined;
+}
+
+function textField(record: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim() !== '') {
+      return value.trim();
+    }
+  }
+  return '';
+}
+
+function listed(record: Record<string, unknown>, keys: string[]): unknown[] {
+  const lists = keys
+    .map((key) => record[key])
+    .filter((value): value is unknown[] => Array.isArray(value));
+  return lists.find((list) => list.length > 0) ?? lists[0] ?? [];
+}
+
+/** 模型常把分册写成 directory、把章节写成 children。收成 volumes/sections 再校验。 */
+function coerceOutlinePayload(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  const volumes = listed(record, ['volumes', 'directory', 'outline', 'chapters']);
+  return {
+    structureMode: record.structureMode,
+    volumes: volumes.map((volume) => {
+      if (typeof volume === 'string') {
+        return { title: volume, sections: [] };
+      }
+      if (!volume || typeof volume !== 'object' || Array.isArray(volume)) {
+        return { title: '', sections: [] };
+      }
+      const item = volume as Record<string, unknown>;
+      const sections = listed(item, ['sections', 'children', 'chapters']);
+      return {
+        title: textField(item, ['title', 'name', 'volumeName', 'heading']),
+        sections: sections.map((section) => {
+          if (typeof section === 'string') {
+            return { title: section };
+          }
+          if (!section || typeof section !== 'object' || Array.isArray(section)) {
+            return { title: '' };
+          }
+          const child = section as Record<string, unknown>;
+          return {
+            title: textField(child, ['title', 'name', 'heading', 'chapter']),
+            requirementIds: stringList(child.requirementIds),
+            scoringIds: stringList(child.scoringIds),
+          };
+        }),
+      };
+    }),
+  };
+}
+
+const ModelSchema = z.preprocess(
+  coerceOutlinePayload,
+  z.object({
+    structureMode: z.enum(['strict_from_tender', 'ai_planned', 'hybrid']).optional(),
+    volumes: z
+      .array(
+        z.object({
+          title: z.string(),
+          sections: z
+            .array(
+              z.object({
+                title: z.string(),
+                requirementIds: z.array(z.string()).optional(),
+                scoringIds: z.array(z.string()).optional(),
+              }),
+            )
+            .optional(),
+        }),
+      )
+      .optional(),
+  }),
+);
 
 export interface OutlineStepInput {
   tenderId: string;
@@ -194,8 +263,22 @@ export async function bidOutlineStep(input: OutlineStepInput, deps: OutlineStepD
     }
     await report(deps, input.tenderId, { step: 4, action: '识别投标文件结构', ai: false, thinking: null });
     const spec = project.tenderSpecJson;
-    const heuristic = buildHeuristicOutline(spec, deps.env.step4.maxOutlineDepth);
     const model = await requestModelOutline(spec, deps);
+    if (model.notice) {
+      await deps.projects.markOutlineFailed(
+        input.tenderId,
+        input.workflowRunId,
+        model.notice.code,
+        model.notice.message,
+      ).catch(() => undefined);
+      return {
+        tenderId: input.tenderId,
+        workflowRunId: input.workflowRunId,
+        status: 'outline_failed',
+        errorMessage: model.notice.message,
+      };
+    }
+    const heuristic = buildHeuristicOutline(spec, deps.env.step4.maxOutlineDepth);
     const outline = model.outline ?? heuristic.outline;
     const structureMode = model.mode ?? heuristic.mode;
     const attachments = await collectAttachments(deps, input.tenderId, outline);
@@ -221,8 +304,8 @@ export async function bidOutlineStep(input: OutlineStepInput, deps: OutlineStepD
       attachmentRefs: attachments,
       step4DraftObjectKey: objectKey,
       outlineNeedsLock: reviewItems.length === 0,
-      errorCode: model.notice?.code ?? null,
-      errorMessage: model.notice?.message ?? null,
+      errorCode: null,
+      errorMessage: null,
     });
     if (!saved) {
       return skipped(input);
@@ -232,7 +315,6 @@ export async function bidOutlineStep(input: OutlineStepInput, deps: OutlineStepD
       tenderId: input.tenderId,
       workflowRunId: input.workflowRunId,
       status: 'awaiting_outline_review',
-      errorMessage: model.notice?.message,
       reviewItems,
     };
   } catch (error) {
@@ -436,8 +518,8 @@ async function requestModelOutline(
   if (!deps.completeOutline && deps.env.summaryModel.provider === 'none') {
     return {};
   }
-  const prompt = [
-    '根据这些材料规划投标目录。',
+  const promptBody = [
+    '根据这些材料规划投标目录。分册放在 volumes，章节放在 sections，标题写入 title。',
     JSON.stringify({
       volumeHints: spec.projectMeta.volumeHints,
       formatNotes: spec.formatSpec.notes,
@@ -445,6 +527,7 @@ async function requestModelOutline(
       scoring: spec.scoringMatrix.items.map((item) => ({ id: item.itemId, item: item.item, maxScore: item.maxScore })),
     }),
   ].join('\n');
+  const prompt = deps.env.summaryModel.provider === 'vllm' ? `${promptBody}\n/no_think` : promptBody;
   let lastError = '目录结构不合法';
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const message = attempt === 0 ? prompt : `${prompt}\n\n上一次没有通过校验：${lastError}。请只返回 JSON，不要重复上一次原文。`;
@@ -631,7 +714,10 @@ async function completeWithAgent(env: TenderEnv, prompt: string): Promise<string
     instructions: SYSTEM_PROMPT,
     model,
   });
-  const output = await agent.generate(prompt);
+  const providerOptions = env.summaryModel.provider === 'vllm'
+    ? { vllm: { chat_template_kwargs: { enable_thinking: false } } }
+    : undefined;
+  const output = await agent.generate(prompt, providerOptions ? { providerOptions } : {});
   return typeof output.text === 'string' ? output.text : '';
 }
 

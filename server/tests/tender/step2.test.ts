@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractChunkHeuristic, extractRequirementsStep, isHeadingFragment, isLayoutNoise, isListLeadIn, isRespondableRequirement, isTableFragment, plainClauseText, scoringRetrievalText, supplementEmptyDimensions } from '../../tender/extract-requirements-step';
+import { buildExtractionPrompt, chunkForModel, chunkNeedsModel, extractChunkHeuristic, extractionFieldNames, extractRequirementsStep, isHeadingFragment, isLayoutNoise, isListLeadIn, isRespondableRequirement, isTableFragment, plainClauseText, scoringRetrievalText, splitPackedExtraction, supplementEmptyDimensions } from '../../tender/extract-requirements-step';
 import { inferDatasetDomains, selectTargetDatasetIds } from '../../tender/ragflow';
-import { sliceTenderMarkdown, type TenderChunk } from '../../tender/step2-slice';
+import { packChunks, sliceTenderMarkdown, type TenderChunk } from '../../tender/step2-slice';
 import type { TenderEnv } from '../../tender/env';
 import {
   EMPTY_FORMAT_SPEC,
@@ -62,6 +62,106 @@ function project(status: ProjectRow['parseStatus'] = 'parsed'): ProjectRow {
     updatedAt: '2026-11-26T00:00:00.000Z',
   };
 }
+
+test('adjacent short chapters share one model call and a long chapter stays alone', () => {
+  const short = Array.from({ length: 10 }, (_value, index) => ({
+    sectionId: `s${index}`,
+    sectionTitle: `第${index}章`,
+    breadcrumb: `第${index}章`,
+    text: '投标人须具备相关资质。',
+    dimensions: ['requirements' as const],
+  }));
+  const packed = packChunks(short, 7_000);
+  assert.ok(packed.length < short.length);
+  assert.equal(packed.flatMap((pack) => pack.members).length, short.length);
+  const alone = packChunks(
+    [
+      {
+        sectionId: 'long',
+        sectionTitle: '长章',
+        breadcrumb: '长章',
+        text: '甲'.repeat(20_000),
+        dimensions: ['requirements'],
+      },
+      {
+        sectionId: 'short',
+        sectionTitle: '短章',
+        breadcrumb: '短章',
+        text: '服务器须支持冗余电源。',
+        dimensions: ['requirements'],
+      },
+    ],
+    7_000,
+  );
+  assert.equal(alone.length, 2);
+  assert.equal(alone[0]?.members.length, 1);
+});
+
+test('a packed model result keeps each quote on its own chapter', () => {
+  const members: TenderChunk[] = [
+    {
+      sectionId: 'a',
+      sectionTitle: '采购需求',
+      breadcrumb: '采购需求',
+      text: '服务器须支持冗余电源。',
+      dimensions: ['requirements'],
+    },
+    {
+      sectionId: 'b',
+      sectionTitle: '商务要求',
+      breadcrumb: '商务要求',
+      text: '投标人须提供近三年业绩。',
+      dimensions: ['requirements'],
+    },
+  ];
+  const parts = splitPackedExtraction(members, {
+    requirements: [
+      { summary: '服务器须支持冗余电源。', sourceQuote: '服务器须支持冗余电源。', sectionId: 'a' },
+      { summary: '投标人须提供近三年业绩。', sourceQuote: '投标人须提供近三年业绩。', sectionId: 'b' },
+    ],
+  });
+  assert.equal(parts[0]?.requirements.some((item) => item.sectionId === 'a'), true);
+  assert.equal(parts[1]?.requirements.some((item) => item.sectionId === 'b'), true);
+  assert.equal(parts[0]?.requirements.some((item) => item.sectionId === 'b'), false);
+});
+
+function chunk(title: string, text: string, dimensions: TenderChunk['dimensions']): TenderChunk {
+  return { sectionId: title, sectionTitle: title, breadcrumb: title, text, dimensions };
+}
+
+test('local chapters stay off the model and obligation chapters still go', () => {
+  assert.equal(chunkNeedsModel(chunk('封面', '项目名称：数字机柜采购', ['requirements'])), false);
+  assert.equal(chunkNeedsModel(chunk('目录', '第一章 投标人须知 ...... 3', ['requirements'])), false);
+  assert.equal(chunkNeedsModel(chunk('法律依据', '根据《中华人民共和国招标投标法》制定本办法。', ['requirements'])), false);
+  assert.equal(chunkNeedsModel(chunk('报名', '投标人须登录交易平台完成注册并缴费。', ['requirements'])), false);
+  assert.equal(chunkNeedsModel(chunk('开标', '开标时间：2026年8月19日13时30分。开标地点：采购中心。', ['requirements'])), false);
+  assert.equal(chunkNeedsModel(chunk('格式', '正本 1 份，副本 2 份，须签章密封。', ['format'])), false);
+  assert.equal(chunkNeedsModel(chunk('采购需求', '服务器须支持冗余电源。', ['requirements'])), true);
+  assert.equal(chunkNeedsModel(chunk('资格', '投标人须提供近三年业绩。', ['requirements'])), true);
+  assert.equal(chunkNeedsModel(chunk('废标', '投标文件未经投标人盖章和单位负责人签字的；', ['disqualification'])), true);
+  assert.equal(chunkNeedsModel(chunk('评分', '技术部分 40 分。', ['scoring'])), true);
+});
+
+test('a format chapter that also states an obligation keeps the requirement field', () => {
+  const prepared = chunkForModel(chunk('格式', '投标人须对技术参数逐条响应。', ['format']));
+  assert.deepEqual(prepared.dimensions, ['format', 'requirements']);
+  assert.deepEqual(extractionFieldNames(prepared.dimensions), ['copies', 'binding', 'seal', 'medium', 'formatNotes', 'requirements']);
+  assert.deepEqual(extractionFieldNames(['scoring']), ['scoring']);
+});
+
+test('extraction prompt names only the requested fields and disables thinking on vllm', () => {
+  const pack = {
+    members: [chunk('评分', '技术部分 40 分。', ['scoring'])],
+    dimensions: ['scoring' as const],
+    text: '技术部分 40 分。',
+  };
+  const vllm = buildExtractionPrompt(pack, 'vllm');
+  assert.match(vllm, /只填写这些字段：scoring/);
+  assert.doesNotMatch(vllm, /requirements/);
+  assert.match(vllm, /\/no_think$/);
+  const deepseek = buildExtractionPrompt(pack, 'deepseek');
+  assert.doesNotMatch(deepseek, /\/no_think/);
+});
 
 test('chapters route to disqualification, scoring, format and requirements', () => {
   const chunks = sliceTenderMarkdown(MARKDOWN, [], 7_000);
@@ -911,4 +1011,86 @@ test('step 2 marks a clause not retrieved when no dataset belongs to its domain'
   assert.equal(output.status, 'requirements_extracted');
   assert.equal(calls, 0);
   assert.equal(saved.requirements[0]?.matchStatus, 'not_retrieved');
+});
+
+test('step 2 retrieves up to eight clauses at once and starts before later chapters finish', async () => {
+  const markdown = ['甲', '乙', '丙', '丁'].map((title) => `# ${title}\n按无效投标处理。`).join('\n\n');
+  let active = 0;
+  let maxActive = 0;
+  let firstRetrieveAt = 0;
+  let lastExtractAt = 0;
+  const output = await extractRequirementsStep(
+    {
+      tenderId: 'tnd_step2',
+      workflowRunId: 'run_step2',
+      parsedObjectKey: 'tenders/tnd_step2/parsed/docling.md',
+      mode: 'chained',
+      stopAfterStep2: true,
+    },
+    {
+      env: {
+        ...env,
+        ragflow: { ...env.ragflow, baseUrl: 'http://localhost:9380', apiKey: 'test-key' },
+      },
+      projects: {
+        async get() {
+          return project();
+        },
+        async markProgress() {
+          return undefined;
+        },
+        async beginChainedExtract() {
+          return true;
+        },
+        async markRequirementsExtracted() {
+          return true;
+        },
+        async markExtractFailed() {
+          throw new Error('should not fail');
+        },
+      },
+      storage: {
+        async getObject() {
+          return Buffer.from(markdown);
+        },
+        async putObject() {
+          return undefined;
+        },
+      },
+      ragflow: {
+        async listDatasets() {
+          return [{ id: 'co-1', name: '企业资质', description: '资质', domains: inferDatasetDomains('企业资质', '资质') }];
+        },
+        async retrieve() {
+          if (firstRetrieveAt === 0) {
+            firstRetrieveAt = Date.now();
+          }
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          active -= 1;
+          return [];
+        },
+      },
+      async extractChunk(chunk) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        lastExtractAt = Date.now();
+        return {
+          rules: Array.from({ length: 10 }, (_, index) => ({
+            sectionId: chunk.sectionId,
+            sectionTitle: chunk.sectionTitle,
+            sourceQuote: `${chunk.sectionTitle}-${index}`,
+            summary: `${chunk.sectionTitle}第${index}项证明材料缺失的按无效投标处理。`,
+            severity: 'high' as const,
+          })),
+          scoring: [],
+          format: {},
+          requirements: [],
+        };
+      },
+    },
+  );
+  assert.equal(output.status, 'requirements_extracted');
+  assert.ok(firstRetrieveAt > 0 && firstRetrieveAt < lastExtractAt);
+  assert.ok(maxActive > 4 && maxActive <= 8);
 });

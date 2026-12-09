@@ -39,6 +39,45 @@ export function routeDimensions(title: string, body: string): ExtractDimension[]
   return dimensions;
 }
 
+const PACK_SECTION_CAP = 8;
+
+export interface PackedChunks {
+  members: TenderChunk[];
+  dimensions: ExtractDimension[];
+  text: string;
+}
+
+/** 相邻短章节合并成一次模型调用。单章超过上限时仍单独发送。 */
+export function packChunks(chunks: TenderChunk[], maxTokens: number): PackedChunks[] {
+  const packs: TenderChunk[][] = [];
+  let current: TenderChunk[] = [];
+  let tokens = 0;
+  const flush = (): void => {
+    if (current.length === 0) {
+      return;
+    }
+    packs.push(current);
+    current = [];
+    tokens = 0;
+  };
+  for (const chunk of chunks) {
+    const size = estimateTokens(chunk.text) + 40;
+    if (current.length > 0 && (current.length >= PACK_SECTION_CAP || tokens + size > maxTokens)) {
+      flush();
+    }
+    current.push(chunk);
+    tokens += size;
+  }
+  flush();
+  return packs.map((members) => ({
+    members,
+    dimensions: [...new Set(members.flatMap((member) => member.dimensions))],
+    text: members
+      .map((member) => `[[sectionId:${member.sectionId}]]\n章节：${member.breadcrumb}\n${member.text}`)
+      .join('\n\n'),
+  }));
+}
+
 export function sliceTenderMarkdown(
   markdown: string,
   sections: TenderSectionIndexItem[],

@@ -19,7 +19,7 @@ import type { ProjectStore } from './db';
 import type { DiscoveredDataset, RagflowClient, RagflowHit } from './ragflow';
 import { focusKnowledgeQuote } from './company-evidence';
 import { evidenceScoreFloor, EVIDENCE_MATCHED_SCORE, selectTargetDatasetIds, type ClauseKind } from './ragflow';
-import { sliceTenderMarkdown, type TenderChunk } from './step2-slice';
+import { packChunks, sliceTenderMarkdown, type ExtractDimension, type TenderChunk } from './step2-slice';
 import type { ObjectStorage } from './storage';
 import {
   EMPTY_FORMAT_SPEC,
@@ -36,9 +36,9 @@ import {
   type SourceAnchor,
 } from './types';
 
-const EXTRACT_PROMPT = `你是招标书条款提取专家。先判断每段文字的用途，再决定是否提取。只根据给定章节原文提取，不要编造。
+const EXTRACT_PROMPT = `你是招标书条款提取专家。只根据给定章节原文提取用户点名的字段，直接输出 JSON，不要解释，不要复述原文。
 只有要求投标人把某项内容写进、附进或以某种形式提交进投标文件的句子，才写入 requirements。计分办法只写入 scoring，无效投标和否决情形只写入 rules，装订、签章、密封、份数只写入 formatNotes。
-报名、注册、购标、缴费、CA 办理、下载招标文件写入 procedureNotes。时间节点、联系人、地址、开标地点写入 scheduleNotes。拿不准的句子写入 unclassified，不要放进 requirements。
+报名、注册、购标、缴费、CA 办理、下载招标文件不要写入 requirements。时间节点、联系人、地址、开标地点不要写入 requirements。
 法律依据、定义、背景、模板、空表、示例、封面、目录、纯数字、编号、电话、日期、页码、单独的金额、证件号都不要提取。
 需求必须是完整句子，同时有对象和约束，例如服务器须支持冗余电源、投标人须提供近三年业绩。表格中的数字要连同列标题和同一行的文字理解。「下列情形之一：」后面还有分条时，不要只提取开头。
 无法归入技术、商务、资格或服务的句子不要写入 requirements。
@@ -47,31 +47,47 @@ summary 和 criteria 写成可读的完整句子，去掉排版符号，不要�
 severity 只用 blocking、high、medium。评分 dimension 只用 commercial、technical、price、other。
 需求 category 只用 technical、commercial、service、personnel。资格条件用 personnel。`;
 
+const ruleItemSchema = z.object({
+  summary: z.string(),
+  severity: z.enum(['blocking', 'high', 'medium']).optional(),
+  sectionId: z.string().optional(),
+  sectionTitle: z.string().optional(),
+  sourceQuote: z.string().optional(),
+});
+
+const scoringItemSchema = z.object({
+  item: z.string(),
+  dimension: z.enum(['commercial', 'technical', 'price', 'other']).optional(),
+  maxScore: z.number().nullable().optional(),
+  criteria: z.string().optional(),
+  sectionId: z.string().optional(),
+  sectionTitle: z.string().optional(),
+  sourceQuote: z.string().optional(),
+});
+
+const requirementItemSchema = z.object({
+  summary: z.string(),
+  category: z.enum(['technical', 'commercial', 'service', 'personnel']).optional(),
+  contentRole: z.enum([
+    'bid_response',
+    'disqualification',
+    'scoring',
+    'submission_format',
+    'bid_procedure',
+    'schedule_contact',
+    'background',
+    'boilerplate',
+    'fragment',
+    'uncertain',
+  ]).optional(),
+  sectionId: z.string().optional(),
+  sectionTitle: z.string().optional(),
+  sourceQuote: z.string().optional(),
+});
+
 const ExtractSchema = z.object({
-  rules: z
-    .array(
-      z.object({
-        summary: z.string(),
-        severity: z.enum(['blocking', 'high', 'medium']).optional(),
-        sectionId: z.string().optional(),
-        sectionTitle: z.string().optional(),
-        sourceQuote: z.string().optional(),
-      }),
-    )
-    .optional(),
-  scoring: z
-    .array(
-      z.object({
-        item: z.string(),
-        dimension: z.enum(['commercial', 'technical', 'price', 'other']).optional(),
-        maxScore: z.number().nullable().optional(),
-        criteria: z.string().optional(),
-        sectionId: z.string().optional(),
-        sectionTitle: z.string().optional(),
-        sourceQuote: z.string().optional(),
-      }),
-    )
-    .optional(),
+  rules: z.array(ruleItemSchema).optional(),
+  scoring: z.array(scoringItemSchema).optional(),
   copies: z.string().nullable().optional(),
   binding: z.string().nullable().optional(),
   seal: z.string().nullable().optional(),
@@ -80,30 +96,53 @@ const ExtractSchema = z.object({
   procedureNotes: z.array(z.string()).optional(),
   scheduleNotes: z.array(z.string()).optional(),
   unclassified: z.array(z.string()).optional(),
-  requirements: z
-    .array(
-      z.object({
-        summary: z.string(),
-        category: z.enum(['technical', 'commercial', 'service', 'personnel']).optional(),
-        contentRole: z.enum([
-          'bid_response',
-          'disqualification',
-          'scoring',
-          'submission_format',
-          'bid_procedure',
-          'schedule_contact',
-          'background',
-          'boilerplate',
-          'fragment',
-          'uncertain',
-        ]).optional(),
-        sectionId: z.string().optional(),
-        sectionTitle: z.string().optional(),
-        sourceQuote: z.string().optional(),
-      }),
-    )
-    .optional(),
+  requirements: z.array(requirementItemSchema).optional(),
 });
+
+/** 送给模型的需求条目不要求逐条标注用途，用途仍由返回后的规则判断。 */
+const requirementRequestSchema = requirementItemSchema.omit({ contentRole: true });
+
+export function extractionFieldNames(dimensions: ExtractDimension[]): string[] {
+  const names: string[] = [];
+  if (dimensions.includes('disqualification')) {
+    names.push('rules');
+  }
+  if (dimensions.includes('scoring')) {
+    names.push('scoring');
+  }
+  if (dimensions.includes('format')) {
+    names.push('copies', 'binding', 'seal', 'medium', 'formatNotes');
+  }
+  if (dimensions.includes('requirements')) {
+    names.push('requirements');
+  }
+  return names;
+}
+
+export function schemaForDimensions(dimensions: ExtractDimension[]): z.ZodObject<z.ZodRawShape> {
+  const names = new Set(extractionFieldNames(dimensions));
+  if (names.size === 0) {
+    return ExtractSchema;
+  }
+  const shape: z.ZodRawShape = {};
+  if (names.has('rules')) {
+    shape.rules = z.array(ruleItemSchema).optional();
+  }
+  if (names.has('scoring')) {
+    shape.scoring = z.array(scoringItemSchema).optional();
+  }
+  if (names.has('copies')) {
+    shape.copies = z.string().nullable().optional();
+    shape.binding = z.string().nullable().optional();
+    shape.seal = z.string().nullable().optional();
+    shape.medium = z.string().nullable().optional();
+    shape.formatNotes = z.array(z.string()).optional();
+  }
+  if (names.has('requirements')) {
+    shape.requirements = z.array(requirementRequestSchema).optional();
+  }
+  return z.object(shape);
+}
 
 export interface ChunkExtraction {
   rules: Array<Omit<DisqualificationRule, 'ruleId' | 'matchStatus' | 'ragflowRefs'>>;
@@ -283,17 +322,18 @@ export async function extractRequirementsStep(
       deps.env.step2.chunkMaxTokens,
     );
     const usesModel = deps.extractChunk === undefined && deps.env.summaryModel.provider !== 'none';
+    const retrieval = openClauseRetrieval(deps);
     await report(deps, input.tenderId, {
       step: 2,
       action: usesModel ? '提取废标、评分、格式与需求' : '按关键词整理条款',
       ai: usesModel,
       thinking: null,
     });
-    const extracted = await collectExtractions(chunks, deps, input.tenderId, usesModel);
+    const extracted = await collectExtractions(chunks, deps, input.tenderId, usesModel, retrieval);
     const rules = numberRules(extracted.rules);
     const scoring = numberScoring(extracted.scoring);
     const requirements = numberRequirements(extracted.requirements);
-    const ragflowNotice = await matchKnowledge(deps, input.tenderId, rules, scoring.items, requirements);
+    const ragflowNotice = await matchKnowledge(deps, input.tenderId, rules, scoring.items, requirements, retrieval);
     const notices = [extracted.notice, ragflowNotice].filter((notice): notice is FailureNotice => Boolean(notice));
     const objectKey = step2SpecObjectKey(input.tenderId);
     await report(deps, input.tenderId, {
@@ -362,57 +402,232 @@ async function collectExtractions(
   deps: ExtractRequirementsDeps,
   tenderId: string,
   usesModel: boolean,
+  retrieval: ClauseRetrieval | undefined,
 ): Promise<{ rules: ChunkExtraction['rules']; scoring: ChunkExtraction['scoring']; format: FormatSpec; requirements: ChunkExtraction['requirements']; procedureNotices: ClassifiedNote[]; scheduleContacts: ClassifiedNote[]; pendingClassification: ClassifiedNote[]; notice?: FailureNotice }> {
   let notice: FailureNotice | undefined;
   let finished = 0;
   const deadline = Date.now() + deps.env.step2.timeoutMs;
   const agent = usesModel ? createExtractAgent(deps.env) : undefined;
-  const parts = await mapPool(chunks, deps.env.step2.concurrency, async (chunk) => {
-    const finish = async (part: ChunkExtraction): Promise<ChunkExtraction> => {
+  const ordered: Array<ChunkExtraction | undefined> = new Array(chunks.length);
+  const modelSlots: number[] = [];
+  chunks.forEach((chunk, index) => {
+    if (agent && !chunkNeedsModel(chunk)) {
+      const extracted = extractChunkHeuristic(chunk);
+      ordered[index] = extracted;
       finished += 1;
+      retrieval?.scheduleExtractions([extracted]);
+    } else {
+      modelSlots.push(index);
+    }
+  });
+  if (usesModel && finished > 0 && modelSlots.length > 0) {
+    await report(deps, tenderId, {
+      step: 2,
+      action: `提取废标、评分、格式与需求（${finished}/${chunks.length} 章）`,
+      ai: false,
+      thinking: null,
+    });
+  }
+  const modelChunks = modelSlots.map((index) => chunkForModel(chunks[index]!));
+  const packs = agent
+    ? packChunks(modelChunks, deps.env.step2.chunkMaxTokens)
+    : modelChunks.map((chunk) => ({ members: [chunk], dimensions: chunk.dimensions, text: chunk.text }));
+  const parts = await mapPool(packs, deps.env.step2.concurrency, async (pack) => {
+    const finish = async (part: ChunkExtraction[]): Promise<ChunkExtraction[]> => {
+      finished += pack.members.length;
       if (usesModel) {
         await report(deps, tenderId, {
           step: 2,
-          action: `提取废标、评分、格式与需求（${finished}/${chunks.length}）`,
+          action: `提取废标、评分、格式与需求（${finished}/${chunks.length} 章）`,
           ai: false,
           thinking: null,
         });
       }
+      retrieval?.scheduleExtractions(part);
       return part;
     };
     if (deps.extractChunk) {
-      return finish(await deps.extractChunk(chunk));
+      const extracted: ChunkExtraction[] = [];
+      for (const member of pack.members) {
+        extracted.push(await deps.extractChunk(member));
+      }
+      return finish(extracted);
     }
     if (!agent || Date.now() >= deadline) {
       if (agent && !notice) {
         notice = { code: 'EXTRACT_PARTIAL', message: '部分章节模型没有及时返回，已按原文整理。' };
       }
-      return finish(extractChunkHeuristic(chunk));
+      return finish(pack.members.map((member) => extractChunkHeuristic(member)));
     }
     try {
-      const extracted = await requestModelExtraction(agent, deps.env, chunk, async (thinking) => {
+      const extracted = await requestModelExtraction(agent, deps.env, pack, async (thinking) => {
         await report(deps, tenderId, {
           step: 2,
-          action: `提取废标、评分、格式与需求（${finished}/${chunks.length}）`,
+          action: `提取废标、评分、格式与需求（${finished}/${chunks.length} 章）`,
           ai: true,
           thinking,
         });
       });
-      return finish(supplementEmptyDimensions(chunk, extracted));
+      const member = pack.members[0];
+      return finish(
+        pack.members.length === 1 && member
+          ? [supplementEmptyDimensions(member, normalizeModelExtraction(member, extracted))]
+          : splitPackedExtraction(pack.members, extracted),
+      );
     } catch (error) {
       notice = modelFailureNotice(error, true);
-      return finish(extractChunkHeuristic(chunk));
+      return finish(pack.members.map((member) => extractChunkHeuristic(member)));
     }
   });
+  const flat = parts.flat();
+  modelSlots.forEach((index, offset) => {
+    ordered[index] = flat[offset];
+  });
+  const resolved = ordered.map((part, index) => {
+    if (part) {
+      return part;
+    }
+    const fallback = extractChunkHeuristic(chunks[index]!);
+    retrieval?.scheduleExtractions([fallback]);
+    return fallback;
+  });
   return {
-    rules: parts.flatMap((part) => part.rules),
-    scoring: parts.flatMap((part) => part.scoring),
-    format: mergeFormat(parts),
-    requirements: parts.flatMap((part) => part.requirements),
-    procedureNotices: mergeNotes(...parts.map((part) => part.procedureNotices ?? [])),
-    scheduleContacts: mergeNotes(...parts.map((part) => part.scheduleContacts ?? [])),
-    pendingClassification: mergeNotes(...parts.map((part) => part.pendingClassification ?? [])),
+    rules: resolved.flatMap((part) => part.rules),
+    scoring: resolved.flatMap((part) => part.scoring),
+    format: mergeFormat(resolved),
+    requirements: resolved.flatMap((part) => part.requirements),
+    procedureNotices: mergeNotes(...resolved.map((part) => part.procedureNotices ?? [])),
+    scheduleContacts: mergeNotes(...resolved.map((part) => part.scheduleContacts ?? [])),
+    pendingClassification: mergeNotes(...resolved.map((part) => part.pendingClassification ?? [])),
     notice,
+  };
+}
+
+/** 检索是在等知识库，不占模型。同一句不重复查，同时最多 8 路。 */
+const RETRIEVAL_CONCURRENCY = 8;
+
+interface RetrievalOutcome {
+  hits?: RagflowHit[];
+  missed?: boolean;
+}
+
+interface ClauseRetrieval {
+  scheduleExtractions(parts: ChunkExtraction[]): void;
+  schedule(kind: ClauseKind, text: string): void;
+  datasets(): Promise<DiscoveredDataset[]>;
+  listFailure(): FailureNotice | undefined;
+  searchFailure(): FailureNotice | undefined;
+  whenIdle(): Promise<void>;
+  outcome(kind: ClauseKind, text: string): RetrievalOutcome | undefined;
+}
+
+function openClauseRetrieval(deps: ExtractRequirementsDeps): ClauseRetrieval | undefined {
+  if (deps.env.ragflow.baseUrl === '' || deps.env.ragflow.apiKey === '') {
+    return undefined;
+  }
+  let listFailure: FailureNotice | undefined;
+  let searchFailure: FailureNotice | undefined;
+  const datasetsPromise = deps.ragflow.listDatasets().catch((error: unknown) => {
+    listFailure = ragflowFailureNotice(error);
+    return [] as DiscoveredDataset[];
+  });
+  const queued = new Set<string>();
+  const tasks: Array<Promise<void>> = [];
+  const outcomes = new Map<string, RetrievalOutcome>();
+  const calls = new Map<string, Promise<RagflowHit[]>>();
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  const acquire = (): Promise<void> => {
+    if (active < RETRIEVAL_CONCURRENCY) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      waiters.push(() => {
+        active += 1;
+        resolve();
+      });
+    });
+  };
+  const release = (): void => {
+    active -= 1;
+    waiters.shift()?.();
+  };
+  const execute = async (kind: ClauseKind, text: string): Promise<void> => {
+    const key = `${kind}\n${text}`;
+    const datasets = await datasetsPromise;
+    if (listFailure || searchFailure) {
+      return;
+    }
+    if (datasets.length === 0) {
+      outcomes.set(key, { missed: true });
+      return;
+    }
+    const datasetIds = selectTargetDatasetIds(datasets, kind);
+    if (datasetIds.length === 0) {
+      outcomes.set(key, { missed: true });
+      return;
+    }
+    const callKey = `${kind}\n${datasetIds.join(',')}\n${text}`;
+    let pending = calls.get(callKey);
+    if (!pending) {
+      await acquire();
+      try {
+        if (searchFailure) {
+          return;
+        }
+        pending = calls.get(callKey);
+        if (!pending) {
+          pending = deps.ragflow.retrieve(text, datasetIds);
+          calls.set(callKey, pending);
+        }
+        outcomes.set(key, { hits: await pending });
+      } catch (error) {
+        calls.delete(callKey);
+        searchFailure ??= ragflowFailureNotice(error);
+      } finally {
+        release();
+      }
+      return;
+    }
+    try {
+      outcomes.set(key, { hits: await pending });
+    } catch (error) {
+      searchFailure ??= ragflowFailureNotice(error);
+    }
+  };
+  const schedule = (kind: ClauseKind, text: string): void => {
+    const trimmed = text.trim();
+    if (trimmed === '') {
+      return;
+    }
+    const key = `${kind}\n${trimmed}`;
+    if (queued.has(key)) {
+      return;
+    }
+    queued.add(key);
+    tasks.push(execute(kind, trimmed));
+  };
+  return {
+    scheduleExtractions(parts: ChunkExtraction[]): void {
+      for (const part of parts) {
+        for (const rule of part.rules) {
+          schedule('disqualification', rule.summary);
+        }
+        for (const item of part.requirements) {
+          schedule(requirementKind(item), item.summary);
+        }
+        for (const item of part.scoring) {
+          schedule('scoring', scoringRetrievalText(item));
+        }
+      }
+    },
+    schedule,
+    datasets: () => datasetsPromise,
+    listFailure: () => listFailure,
+    searchFailure: () => searchFailure,
+    whenIdle: () => Promise.all(tasks).then(() => undefined),
+    outcome: (kind, text) => outcomes.get(`${kind}\n${text.trim()}`),
   };
 }
 
@@ -422,9 +637,11 @@ async function matchKnowledge(
   rules: DisqualificationRule[],
   scoring: ScoringItem[],
   requirements: RequirementItem[],
+  retrieval: ClauseRetrieval | undefined,
 ): Promise<FailureNotice | undefined> {
-  if (deps.env.ragflow.baseUrl === '' || deps.env.ragflow.apiKey === '') {
-    markRetrieval(retrievalTargets(rules, scoring, requirements), 'not_retrieved');
+  const targets = retrievalTargets(rules, scoring, requirements);
+  if (!retrieval) {
+    markRetrieval(targets, 'not_retrieved');
     return undefined;
   }
   await report(deps, tenderId, {
@@ -433,35 +650,39 @@ async function matchKnowledge(
     ai: false,
     thinking: null,
   });
-  let datasets: DiscoveredDataset[] = [];
-  try {
-    datasets = await deps.ragflow.listDatasets();
-  } catch (error) {
-    return ragflowFailureNotice(error);
+  const datasets = await retrieval.datasets();
+  if (retrieval.listFailure()) {
+    return retrieval.listFailure();
   }
-  const targets = retrievalTargets(rules, scoring, requirements);
   if (datasets.length === 0) {
     markRetrieval(targets, 'not_retrieved');
     return undefined;
   }
   for (const target of targets) {
-    try {
-      const datasetIds = selectTargetDatasetIds(datasets, target.kind);
-      if (datasetIds.length === 0) {
-        target.apply('not_retrieved', []);
-        continue;
-      }
-      const hits = (await deps.ragflow.retrieve(target.text, datasetIds)).flatMap((hit) => {
-        const quote = focusKnowledgeQuote(target.text, hit.quote);
-        return quote === '' ? [] : [{ ...hit, quote }];
-      });
-      const match = matchFromHits(hits, datasets, deps.env.ragflow.minScore);
-      target.apply(match.status, match.refs);
-    } catch (error) {
-      return ragflowFailureNotice(error);
-    }
+    retrieval.schedule(target.kind, target.text);
   }
-  return undefined;
+  await retrieval.whenIdle();
+  for (const target of targets) {
+    const datasetIds = selectTargetDatasetIds(datasets, target.kind);
+    if (datasetIds.length === 0) {
+      target.apply('not_retrieved', []);
+      continue;
+    }
+    const outcome = retrieval.outcome(target.kind, target.text);
+    if (!outcome?.hits) {
+      if (outcome?.missed) {
+        target.apply('not_retrieved', []);
+      }
+      continue;
+    }
+    const hits = outcome.hits.flatMap((hit) => {
+      const quote = focusKnowledgeQuote(target.text, hit.quote);
+      return quote === '' ? [] : [{ ...hit, quote }];
+    });
+    const match = matchFromHits(hits, datasets, deps.env.ragflow.minScore);
+    target.apply(match.status, match.refs);
+  }
+  return retrieval.searchFailure();
 }
 
 function markRetrieval(
@@ -487,6 +708,12 @@ export function scoringRetrievalText(item: Pick<ScoringItem, 'item' | 'criteria'
   return unique.join('\n').slice(0, 500);
 }
 
+function requirementKind(item: { summary: string; category?: RequirementItem['category'] }): ClauseKind {
+  return /人员|项目经理|建造师|职称|团队/.test(item.summary) || item.category === 'personnel'
+    ? 'personnel'
+    : 'requirement';
+}
+
 function retrievalTargets(
   rules: DisqualificationRule[],
   scoring: ScoringItem[],
@@ -502,9 +729,7 @@ function retrievalTargets(
       },
     })),
     ...requirements.map((item) => ({
-      kind: /人员|项目经理|建造师|职称|团队/.test(item.summary) || item.category === 'personnel'
-        ? 'personnel' as const
-        : 'requirement' as const,
+      kind: requirementKind(item),
       text: item.summary,
       apply: (status: MatchStatus, refs: RagflowRef[]) => {
         item.matchStatus = status;
@@ -621,19 +846,44 @@ function createExtractAgent(env: TenderEnv): Agent | undefined {
   });
 }
 
+export function buildExtractionPrompt(
+  pack: { members: TenderChunk[]; dimensions: ExtractDimension[]; text: string },
+  provider: TenderEnv['summaryModel']['provider'],
+): string {
+  const fields = extractionFieldNames(pack.dimensions);
+  const fieldLine = fields.length > 0 ? `只填写这些字段：${fields.join('、')}。其他字段不要输出。` : '只返回 JSON。';
+  const body = pack.members.length === 1
+    ? [
+      fieldLine,
+      `sectionId：${pack.members[0]?.sectionId ?? ''}`,
+      `章节：${pack.members[0]?.breadcrumb ?? ''}`,
+      '正文：',
+      pack.members[0]?.text ?? '',
+    ].join('\n')
+    : [
+      fieldLine,
+      `正文含多个章节。每条 ${['rules', 'scoring', 'requirements'].filter((name) => fields.includes(name)).join('、') || '内容'} 的 sectionId 必须照抄对应的 [[sectionId:...]]，sourceQuote 必须来自该章节原文。`,
+      '正文：',
+      pack.text,
+    ].join('\n');
+  return provider === 'vllm' ? `${body}\n/no_think` : body;
+}
+
+function noThinkProviderOptions(env: TenderEnv): { vllm: { chat_template_kwargs: { enable_thinking: false } } } | undefined {
+  if (env.summaryModel.provider !== 'vllm') {
+    return undefined;
+  }
+  return { vllm: { chat_template_kwargs: { enable_thinking: false } } };
+}
+
 async function requestModelExtraction(
   agent: Agent,
   env: TenderEnv,
-  chunk: TenderChunk,
+  pack: { members: TenderChunk[]; dimensions: ExtractDimension[]; text: string },
   onThinking: (text: string) => Promise<void>,
-): Promise<ChunkExtraction> {
-  const prompt = [
-    `需要提取的维度：${chunk.dimensions.join('、')}`,
-    `sectionId：${chunk.sectionId}`,
-    `章节：${chunk.breadcrumb}`,
-    '正文：',
-    chunk.text,
-  ].join('\n');
+): Promise<unknown> {
+  const prompt = buildExtractionPrompt(pack, env.summaryModel.provider);
+  const providerOptions = noThinkProviderOptions(env);
   let lastError = '条款结构不合法';
   for (let attempt = 0; attempt <= env.step2.maxRetries; attempt += 1) {
     try {
@@ -641,7 +891,10 @@ async function requestModelExtraction(
         attempt === 0
           ? prompt
           : `${prompt}\n\n上一次没有通过校验：${lastError}。请只返回 JSON，不要重复上一次原文。`,
-        { structuredOutput: { schema: ExtractSchema } },
+        {
+          structuredOutput: { schema: schemaForDimensions(pack.dimensions), providerOptions },
+          providerOptions,
+        },
       );
       const object = await withTimeout(
         (async () => {
@@ -672,7 +925,7 @@ async function requestModelExtraction(
         })(),
         env.step2.chunkTimeoutMs ?? 45_000,
       );
-      return normalizeModelExtraction(chunk, object);
+      return object;
     } catch (error) {
       lastError = clipModelError(error);
       if (/超时|timeout/i.test(lastError)) {
@@ -681,6 +934,146 @@ async function requestModelExtraction(
     }
   }
   throw new Error(lastError);
+}
+
+export function splitPackedExtraction(members: TenderChunk[], value: unknown): ChunkExtraction[] {
+  const parsed = ExtractSchema.safeParse(value);
+  const data = parsed.success ? parsed.data : {};
+  const buckets = members.map((): ChunkExtraction => ({
+    rules: [],
+    scoring: [],
+    format: {},
+    requirements: [],
+    procedureNotices: [],
+    scheduleContacts: [],
+    pendingClassification: [],
+  }));
+  const place = (sectionId?: string, sectionTitle?: string, quote?: string): number => {
+    const probe = (quote ?? '').replace(/\s+/g, '').slice(0, 24);
+    if (probe.length >= 8) {
+      const found = members.findIndex((member) => member.text.replace(/\s+/g, '').includes(probe));
+      if (found >= 0) {
+        return found;
+      }
+    }
+    const id = sectionId?.trim();
+    if (id) {
+      const found = members.findIndex((member) => member.sectionId === id);
+      if (found >= 0) {
+        return found;
+      }
+    }
+    const title = sectionTitle?.trim();
+    if (title) {
+      const found = members.findIndex((member) => member.sectionTitle === title);
+      if (found >= 0) {
+        return found;
+      }
+    }
+    return members.length === 1 ? 0 : -1;
+  };
+  for (const rule of data.rules ?? []) {
+    const summary = plainClauseText(rule.summary);
+    const index = place(rule.sectionId, rule.sectionTitle, rule.sourceQuote || summary);
+    const member = members[index];
+    if (summary === '' || !member || !buckets[index]) {
+      continue;
+    }
+    buckets[index].rules.push({
+      sectionId: member.sectionId,
+      sectionTitle: member.sectionTitle,
+      sourceQuote: rule.sourceQuote?.trim() || summary,
+      summary,
+      severity: rule.severity ?? 'medium',
+    });
+  }
+  for (const item of data.scoring ?? []) {
+    const name = plainClauseText(item.item);
+    const criteria = plainClauseText(item.criteria ?? '');
+    const index = place(item.sectionId, item.sectionTitle, item.sourceQuote || name);
+    const member = members[index];
+    if (name === '' || !member || !buckets[index]) {
+      continue;
+    }
+    buckets[index].scoring.push({
+      sectionId: member.sectionId,
+      sectionTitle: member.sectionTitle,
+      sourceQuote: item.sourceQuote?.trim() || name,
+      item: name,
+      dimension: item.dimension ?? 'other',
+      maxScore: item.maxScore ?? null,
+      criteria: criteria || name,
+    });
+  }
+  const formatText = [data.copies, data.binding, data.seal, data.medium, ...(data.formatNotes ?? [])]
+    .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    .join('\n');
+  const formatIndex = place(undefined, undefined, formatText);
+  const formatBucket = buckets[formatIndex >= 0 ? formatIndex : 0];
+  if (formatBucket) {
+    formatBucket.format = {
+      copies: data.copies ?? null,
+      binding: data.binding ?? null,
+      seal: data.seal ?? null,
+      medium: data.medium ?? null,
+      notes: data.formatNotes ?? [],
+    };
+  }
+  for (const item of data.requirements ?? []) {
+    const summary = plainClauseText(item.summary);
+    const index = place(item.sectionId, item.sectionTitle, item.sourceQuote || summary);
+    const member = members[index];
+    const bucket = buckets[index];
+    if (summary === '' || !member || !bucket) {
+      continue;
+    }
+    const role = resolvedRole(summary, { contentRole: item.contentRole, category: item.category });
+    if (role === 'bid_response') {
+      bucket.requirements.push({
+        sectionId: member.sectionId,
+        sectionTitle: member.sectionTitle,
+        sourceQuote: item.sourceQuote?.trim() || summary,
+        summary,
+        category: item.category && item.category !== 'technical' ? item.category : categoryForLine(summary),
+      });
+    } else if (role === 'bid_procedure') {
+      bucket.procedureNotices?.push(classifiedNote(member, summary, 'bid_procedure'));
+    } else if (role === 'schedule_contact') {
+      bucket.scheduleContacts?.push(classifiedNote(member, summary, 'schedule_contact'));
+    } else if (role === 'uncertain') {
+      bucket.pendingClassification?.push(classifiedNote(member, summary, 'uncertain'));
+    }
+  }
+  for (const line of data.procedureNotes ?? []) {
+    const summary = plainClauseText(line);
+    const index = place(undefined, undefined, summary);
+    const member = members[index];
+    if (summary !== '' && member && buckets[index]) {
+      buckets[index]?.procedureNotices?.push(classifiedNote(member, summary, 'bid_procedure'));
+    }
+  }
+  for (const line of data.scheduleNotes ?? []) {
+    const summary = plainClauseText(line);
+    const index = place(undefined, undefined, summary);
+    const member = members[index];
+    if (summary !== '' && member && buckets[index]) {
+      buckets[index]?.scheduleContacts?.push(classifiedNote(member, summary, 'schedule_contact'));
+    }
+  }
+  for (const line of data.unclassified ?? []) {
+    const summary = plainClauseText(line);
+    const index = place(undefined, undefined, summary);
+    const member = members[index];
+    if (summary !== '' && member && buckets[index]) {
+      buckets[index]?.pendingClassification?.push(classifiedNote(member, summary, 'uncertain'));
+    }
+  }
+  return members.map((member, index) => supplementEmptyDimensions(member, buckets[index] ?? {
+    rules: [],
+    scoring: [],
+    format: {},
+    requirements: [],
+  }));
 }
 
 function normalizeModelExtraction(chunk: TenderChunk, value: unknown): ChunkExtraction {
@@ -1165,6 +1558,41 @@ export function resolvedRole(
     return 'bid_response';
   }
   return 'uncertain';
+}
+
+/** 封面、目录、法律依据、报名缴费、开标时间这类整章不送模型。废标和评分仍送模型。 */
+export function chunkNeedsModel(chunk: TenderChunk): boolean {
+  if (chunk.dimensions.includes('disqualification') || chunk.dimensions.includes('scoring')) {
+    return true;
+  }
+  return modelRequirementLines(chunk.text).length > 0;
+}
+
+/** 格式章里若夹着需要模型判断的约束句，补上需求维度，避免这一批的返回结构把需求丢掉。 */
+export function chunkForModel(chunk: TenderChunk): TenderChunk {
+  if (chunk.dimensions.includes('requirements') || modelRequirementLines(chunk.text).length === 0) {
+    return chunk;
+  }
+  return { ...chunk, dimensions: [...chunk.dimensions, 'requirements'] };
+}
+
+function modelRequirementLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#') && !isContentsLine(line) && isRespondableShape(line))
+    .filter((line) => {
+      const role = keywordRole(plainClauseText(line));
+      return role === undefined || role === 'scoring' || role === 'disqualification';
+    });
+}
+
+function isContentsLine(text: string): boolean {
+  const compact = plainClauseText(text).replace(/\s+/g, '');
+  if (/[·.…]{2,}\d+$/.test(compact)) {
+    return true;
+  }
+  return /第.{1,12}[章节]/.test(compact) && /\d{1,4}$/.test(compact) && !/[。；！？]/.test(compact);
 }
 
 function keywordRole(text: string): ContentRole | undefined {

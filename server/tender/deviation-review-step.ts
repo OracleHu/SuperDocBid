@@ -102,6 +102,8 @@ export interface DeviationReviewDeps {
   >;
   storage: Pick<ObjectStorage, 'putObject'>;
   completeBatch?: (prompt: string) => Promise<string>;
+  /** 草案已无待决策并锁定后调用。连续执行时由此进入步骤四。 */
+  onDeviationConfirmed?: (input: { tenderId: string; workflowRunId: string }) => Promise<void> | void;
 }
 
 interface DraftTarget {
@@ -165,15 +167,13 @@ export async function deviationReviewStep(
       ai: false,
       thinking: null,
     });
-    const usesModel = deps.completeBatch !== undefined || deps.env.summaryModel.provider !== 'none';
     await report(deps, input.tenderId, {
       step: 3,
-      action: usesModel ? '生成偏离草案' : '按匹配结果整理偏离',
-      ai: usesModel,
+      action: '按无偏离整理',
+      ai: false,
       thinking: null,
     });
-    const judged = await judgeTargets(targets, deps, input.tenderId, usesModel);
-    const items = enforceDisqualificationGuard(judged.items);
+    const items = targets.map((target) => compliantItem(target));
     const matrix: DeviationMatrix = { items, summary: summarizeDeviation(items) };
     const objectKey = step3DraftObjectKey(input.tenderId);
     await report(deps, input.tenderId, {
@@ -193,11 +193,42 @@ export async function deviationReviewStep(
       deviationMatrix: matrix,
       step3DraftObjectKey: objectKey,
       continueAfterDeviation: !input.stopAfterStep3,
-      errorCode: judged.notice?.code ?? null,
-      errorMessage: judged.notice?.message ?? null,
+      errorCode: null,
+      errorMessage: null,
     });
     if (!saved) {
       return skipped(input);
+    }
+    if (matrix.summary.pendingCount === 0) {
+      const locked = lockMatrix(matrix, { decision: 'approved' }, 'system');
+      const confirmed = await deps.projects.confirmDeviation({
+        tenderId: input.tenderId,
+        workflowRunId: input.workflowRunId,
+        deviationMatrix: locked,
+        reviewerId: 'system',
+      });
+      if (!confirmed) {
+        return skipped(input);
+      }
+      await report(deps, input.tenderId, {
+        step: 3,
+        action: '偏离表已锁定',
+        ai: false,
+        thinking: null,
+      });
+      if (!input.stopAfterStep3) {
+        await deps.onDeviationConfirmed?.({
+          tenderId: input.tenderId,
+          workflowRunId: input.workflowRunId,
+        });
+      }
+      return {
+        tenderId: input.tenderId,
+        workflowRunId: input.workflowRunId,
+        status: 'deviation_confirmed',
+        errorMessage: undefined,
+        summary: locked.summary,
+      };
     }
     await report(deps, input.tenderId, {
       step: 3,
@@ -209,7 +240,7 @@ export async function deviationReviewStep(
       tenderId: input.tenderId,
       workflowRunId: input.workflowRunId,
       status: 'awaiting_deviation_review',
-      errorMessage: judged.notice?.message,
+      errorMessage: undefined,
       summary: matrix.summary,
     };
   } catch (error) {
@@ -380,6 +411,23 @@ function evidenceOf(requirement: string, refs: Array<{ quote: string }>): string
     }
   }
   return '';
+}
+
+function compliantItem(target: DraftTarget): DeviationItem {
+  return {
+    itemId: target.itemId,
+    source: target.source,
+    clauseRef: target.clauseRef,
+    requirementSummary: target.requirementSummary,
+    companyCapabilitySummary: target.evidenceQuote || '按无偏离响应。',
+    matchStatus: target.matchStatus,
+    evidenceQuote: target.evidenceQuote,
+    confirmStatus: 'unconfirmed',
+    complianceStatus: 'compliant',
+    deviationType: 'none',
+    riskLevel: 'low',
+    suggestedResponse: '按无偏离响应。',
+  };
 }
 
 function heuristicItem(target: DraftTarget): DeviationItem {

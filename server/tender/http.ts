@@ -4,18 +4,34 @@
  * 旧的 /api/documents 仍由 server/http.ts 提供，本路由挂在 /api/tenders。
  */
 import type { DeviationReviewLine } from '../../shared/deviation-review-text';
+import { randomUUID } from 'node:crypto';
 import { Router, type ErrorRequestHandler } from 'express';
 import multer from 'multer';
+import { generateAssistDraft, searchKnowledgeBase } from './assist';
+import { checkTenderFile } from './file-check';
 import { createWorkflowRunId } from './ids';
 import { summaryFromSpec } from './summary';
+import { validateResponseDocx } from './validate-docx';
 import type { DeviationResume } from './deviation-review-step';
 import { collectOutlineIssues, type OutlineChoice } from './outline-step';
 import { acceptUploadedAttachment } from './assemble-attachments-step';
 import type { TenderRuntime } from './runtime';
-import { bindCustomUploadedTemplate, slotsFromTemplateXml } from './deliverable-template';
+import { contentSignature, generateSlotCandidates, saveSlotText, selectSlotCandidate, slotViews } from './content-slots';
+import { bindCustomUploadedTemplate, fillMasterDocx, slotsFromTemplateXml } from './deliverable-template';
+import { bindProjectTemplates, classifySegment, confirmTailOrder } from './template-bind-step';
+import { packageCodeOf, volumeTypeOf } from './export-docx';
+import type {
+  BidDeliverable,
+  DisqualificationRule,
+  OutlineNode,
+  RequiredTable,
+  RequirementItem,
+  ScoringItem,
+  TenderSpecJson,
+} from './types';
 import { acceptTenderUpload } from './upload-service';
 import { getTenderRuntime } from './runtime';
-import { TenderHttpError, type DeviationMatrix } from './types';
+import { TenderHttpError, type DeviationMatrix, type ParseStatus } from './types';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -44,7 +60,17 @@ function readFlag(value: unknown): boolean | undefined {
 }
 
 function deviationPayload(matrix: DeviationMatrix | undefined):
-  | (DeviationMatrix['summary'] & { reviewItems: DeviationReviewLine[] })
+  | (DeviationMatrix['summary'] & {
+      reviewItems: DeviationReviewLine[];
+      itemTotal: number;
+      items: Array<{
+        itemId: string;
+        source: DeviationReviewLine['source'];
+        clauseRef: string;
+        complianceStatus: string;
+        requirementSummary: string;
+      }>;
+    })
   | undefined {
   if (!matrix) {
     return undefined;
@@ -64,7 +90,18 @@ function deviationPayload(matrix: DeviationMatrix | undefined):
       suggestedResponse: item.suggestedResponse,
       complianceStatus: item.complianceStatus,
     }));
-  return { ...matrix.summary, reviewItems };
+  return {
+    ...matrix.summary,
+    reviewItems,
+    items: matrix.items.slice(0, 80).map((item) => ({
+      itemId: item.itemId,
+      source: item.source,
+      clauseRef: item.clauseRef,
+      complianceStatus: item.complianceStatus,
+      requirementSummary: clipText(item.requirementSummary),
+    })),
+    itemTotal: matrix.items.length,
+  };
 }
 
 function countOutline(nodes: { children?: unknown[] }[] | undefined): { volumes: number; sections: number } {
@@ -104,11 +141,131 @@ function specCounts(spec: Parameters<typeof collectOutlineIssues>[0]) {
   };
 }
 
-function exportPayload(spec: Parameters<typeof collectOutlineIssues>[0]) {
-  const deliverables = spec.deliverables ?? [];
-  if (deliverables.length === 0 && !spec.exportBatch) {
+function clipText(value: string): string {
+  return value.replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+function collectLeafTitles(node: OutlineNode): string[] {
+  if (node.children.length === 0) {
+    return [node.title];
+  }
+  return node.children.flatMap((child) => collectLeafTitles(child));
+}
+
+function outlineVolumes(nodes: OutlineNode[] | undefined) {
+  return (nodes ?? []).map((node, index) => {
+    const title = node.volumeName || node.title;
+    const leaves = collectLeafTitles(node);
+    return {
+      title,
+      packageCode: packageCodeOf(title, index),
+      volumeType: volumeTypeOf(title),
+      leafCount: leaves.length,
+      leaves: leaves.slice(0, 20),
+    };
+  });
+}
+
+function clausePayload(spec: TenderSpecJson) {
+  const extracted = Boolean(spec.step2SpecObjectKey)
+    || spec.requirements.length > 0
+    || spec.disqualificationRules.length > 0
+    || spec.scoringMatrix.items.length > 0
+    || (spec.formatSpec.requiredTables?.length ?? 0) > 0;
+  if (!extracted) {
     return undefined;
   }
+  return {
+    requirements: spec.requirements.slice(0, 120).map((item) => ({
+      id: item.requirementId,
+      summary: item.summary,
+      category: item.category,
+      sectionTitle: item.sectionTitle,
+      sourceQuote: item.sourceQuote,
+      enabled: item.enabled !== false,
+    })),
+    requirementTotal: spec.requirements.length,
+    scoring: spec.scoringMatrix.items.slice(0, 120).map((item) => ({
+      id: item.itemId,
+      summary: item.item,
+      maxScore: item.maxScore,
+      dimension: item.dimension,
+      criteria: item.criteria,
+      sectionTitle: item.sectionTitle,
+      sourceQuote: item.sourceQuote,
+      enabled: item.enabled !== false,
+    })),
+    scoringTotal: spec.scoringMatrix.items.length,
+    rules: spec.disqualificationRules.slice(0, 120).map((item) => ({
+      id: item.ruleId,
+      summary: item.summary,
+      severity: item.severity,
+      sectionTitle: item.sectionTitle,
+      sourceQuote: item.sourceQuote,
+      enabled: item.enabled !== false,
+    })),
+    ruleTotal: spec.disqualificationRules.length,
+    procedures: (spec.procedureNotices ?? []).slice(0, 40).map((item) => clipText(item.summary)),
+    procedureTotal: spec.procedureNotices?.length ?? 0,
+    schedules: (spec.scheduleContacts ?? []).slice(0, 40).map((item) => clipText(item.summary)),
+    scheduleTotal: spec.scheduleContacts?.length ?? 0,
+    pending: (spec.pendingClassification ?? []).slice(0, 40).map((item) => clipText(item.summary)),
+    pendingTotal: spec.pendingClassification?.length ?? 0,
+    formatNotes: spec.formatSpec.notes.slice(0, 12),
+    requiredTables: (spec.formatSpec.requiredTables ?? []).map((item) => item.tableTitle),
+    requiredTableDetails: (spec.formatSpec.requiredTables ?? []).map((item) => ({
+      tableId: item.tableId,
+      tableTitle: item.tableTitle,
+      tableType: item.tableType,
+      isMandatory: item.isMandatory,
+      columns: item.columns,
+      sourceEvidence: item.sourceEvidence,
+      enabled: item.enabled !== false,
+    })),
+  };
+}
+
+function deliverableView(
+  item: BidDeliverable,
+  skippedIds: ReadonlySet<string>,
+  outline: OutlineNode[] | undefined,
+  projectId: string,
+) {
+  const slots = item.templateSpec?.slots ?? [];
+  const writable = slotViews(item, outline, projectId);
+  return {
+    deliverableId: item.deliverableId,
+    tabTitle: item.tabTitle,
+    packageCode: item.packageCode,
+    volumeType: item.volumeType,
+    docVersion: item.docVersion,
+    tabStatus: item.tabStatus,
+    docxObjectKey: item.docxObjectKey,
+    warningCount: item.checkReport?.warningCount ?? 0,
+    errorCount: item.checkReport?.errorCount ?? 0,
+    templateReady: item.templateReady === true,
+    legacyWithoutMaster: item.templateReady === undefined && !item.templateSpec,
+    hasMaster: Boolean(item.templateSpec?.baseTemplateObjectKey),
+    prescribedTemplate: item.templateSpec?.sourceType === 'tender_extracted',
+    templateVersion: item.templateSpec?.templateVersion ?? 0,
+    pendingCount: item.pendingSegments?.length ?? 0,
+    pendingTitles: (item.pendingSegments ?? []).slice(0, 12).map((segment) => segment.volumeTitle || segment.id),
+    tailOrderConfirmed: item.tailOrderConfirmed === true,
+    lastError: item.lastError ?? item.lastFailure?.message ?? null,
+    choicePending: slots.filter((slot) => slot.fillType === '二选一' && slot.selectedIndex !== 0 && slot.selectedIndex !== 1).length,
+    leafCount: item.leafSectionIds?.length ?? item.isolationScope.allowedSectionIds.length,
+    contentSlots: writable,
+    contentSignature: contentSignature(writable),
+    skipped: skippedIds.has(item.deliverableId),
+  };
+}
+
+function exportPayload(spec: Parameters<typeof collectOutlineIssues>[0], projectId: string) {
+  const deliverables = spec.deliverables ?? [];
+  if (deliverables.length === 0 && !spec.exportBatch && !spec.exportHold) {
+    return undefined;
+  }
+  const skippedIds = new Set(spec.exportHold?.skippedIds ?? []);
   return {
     activeDeliverableId: spec.activeDeliverableId ?? null,
     batchId: spec.exportBatch?.batchId ?? null,
@@ -118,17 +275,14 @@ function exportPayload(spec: Parameters<typeof collectOutlineIssues>[0]) {
     passedCount: deliverables.filter((item) => item.tabStatus === 'passed').length,
     warningCount: deliverables.filter((item) => item.tabStatus === 'warning').length,
     failedCount: deliverables.filter((item) => item.tabStatus === 'failed').length,
-    deliverables: deliverables.map((item) => ({
-      deliverableId: item.deliverableId,
-      tabTitle: item.tabTitle,
-      packageCode: item.packageCode,
-      volumeType: item.volumeType,
-      docVersion: item.docVersion,
-      tabStatus: item.tabStatus,
-      docxObjectKey: item.docxObjectKey,
-      warningCount: item.checkReport?.warningCount ?? 0,
-      errorCount: item.checkReport?.errorCount ?? 0,
-    })),
+    hold: spec.exportHold
+      ? {
+          exportedIds: spec.exportHold.exportedIds,
+          skippedIds: spec.exportHold.skippedIds,
+          skippedTitles: spec.exportHold.skippedTitles,
+        }
+      : null,
+    deliverables: deliverables.map((item) => deliverableView(item, skippedIds, spec.bidOutline, projectId)),
   };
 }
 
@@ -144,6 +298,11 @@ function attachmentPayload(spec: Parameters<typeof collectOutlineIssues>[0]) {
     needsCheckCount: assembly.needsCheckCount,
     failedCount: assembly.failedCount,
     missingTitles: assembly.items.filter((item) => item.status === 'missing').map((item) => item.title),
+    items: assembly.items.map((item) => ({
+      refId: item.refId,
+      title: item.title,
+      status: item.status,
+    })),
   };
 }
 
@@ -158,7 +317,21 @@ function outlinePayload(spec: Parameters<typeof collectOutlineIssues>[0]) {
     volumeCount: outline.volumes,
     sectionCount: outline.sections,
     reviewItems: collectOutlineIssues(spec),
+    volumes: outlineVolumes(spec.bidOutline),
   };
+}
+
+async function continueFromLockedOutline(
+  runtime: ReturnType<typeof getTenderRuntime>,
+  tenderId: string,
+  workflowRunId: string,
+  _continueAfter: boolean,
+): Promise<ParseStatus> {
+  const bound = await bindProjectTemplates(
+    { tenderId, workflowRunId },
+    { projects: runtime.projects, storage: runtime.storage },
+  );
+  return bound.status === 'skipped' ? 'outline_confirmed' : bound.status;
 }
 
 async function chainOutline(
@@ -181,6 +354,85 @@ async function chainOutline(
 
 export function createTenderRouter(): Router {
   const router = Router();
+
+  router.post('/knowledge/search', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const query = typeof request.body?.query === 'string' ? request.body.query : '';
+      const datasetIds = Array.isArray(request.body?.datasetIds)
+        ? request.body.datasetIds.filter((item: unknown): item is string => typeof item === 'string' && item.trim() !== '')
+        : undefined;
+      const topK = typeof request.body?.topK === 'number' ? request.body.topK : undefined;
+      const result = await searchKnowledgeBase(
+        { query, datasetIds, topK },
+        { env: runtime.env, ragflow: runtime.ragflow },
+      );
+      response.json(result);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.get('/knowledge/image/:imageId', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const imageId = String(request.params.imageId ?? '').trim();
+      if (!imageId) {
+        throw new TenderHttpError('缺少图片编号。', 400, 'IMAGE_ID_REQUIRED');
+      }
+      if (!runtime.env.ragflow.baseUrl || !runtime.env.ragflow.apiKey) {
+        throw new TenderHttpError('未配置 RAGFlow。', 400, 'RAGFLOW_NOT_CONFIGURED');
+      }
+      const bytes = await runtime.ragflow.fetchImage(imageId);
+      const isPng = bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50;
+      const isWebp = bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF';
+      response.setHeader('Content-Type', isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg');
+      response.send(bytes);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.post('/assist/draft', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const instruction = typeof request.body?.instruction === 'string' ? request.body.instruction : '';
+      const selectedText = typeof request.body?.selectedText === 'string' ? request.body.selectedText : undefined;
+      const clauseText = typeof request.body?.clauseText === 'string' ? request.body.clauseText : undefined;
+      if (!instruction.trim() && !(clauseText?.trim()) && !(selectedText?.trim())) {
+        throw new TenderHttpError('请提供写作要求或选择一条招标要求。', 400, 'ASSIST_PROMPT_EMPTY');
+      }
+      const result = await generateAssistDraft(
+        {
+          instruction,
+          selectedText,
+          clauseText,
+          useKnowledge: request.body?.useKnowledge !== false,
+        },
+        { env: runtime.env, ragflow: runtime.ragflow },
+      );
+      response.json(result);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.get('/latest', async (_request, response) => {
+    try {
+      const latest = await getTenderRuntime().projects.latestUpdated();
+      if (!latest) {
+        throw new TenderHttpError('还没有标书。', 404, 'TENDER_NOT_FOUND');
+      }
+      response.json({
+        tenderId: latest.id,
+        filename: latest.originalFilename,
+        status: latest.parseStatus,
+        updatedAt: latest.updatedAt,
+      });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
 
   router.post('/', upload.single('file'), async (request, response) => {
     try {
@@ -247,9 +499,13 @@ export function createTenderRouter(): Router {
         parsedObjectKey: project.parsedObjectKey ?? undefined,
         tenderSummary: summaryFromSpec(project.tenderSpecJson),
         deviation: deviationPayload(project.tenderSpecJson.deviationMatrix),
+        clauses: clausePayload(project.tenderSpecJson),
         outline: outlinePayload(project.tenderSpecJson),
         attachments: attachmentPayload(project.tenderSpecJson),
-        export: exportPayload(project.tenderSpecJson),
+        export: exportPayload(project.tenderSpecJson, project.id),
+        pendingSegments: project.tenderSpecJson.pendingSegments ?? [],
+        templates: project.tenderSpecJson.uploadedTemplates ?? [],
+        lastValidation: project.tenderSpecJson.lastValidation ?? undefined,
         sections: project.tenderSpecJson.sectionsSummary
           ? {
               totalLeaves: project.tenderSpecJson.sectionsSummary.totalLeaves,
@@ -493,18 +749,14 @@ export function createTenderRouter(): Router {
         choice,
       );
       const updated = await runtime.projects.get(tenderId);
-      let status = result.status === 'skipped' ? updated?.parseStatus ?? project.parseStatus : result.status;
-      if (status === 'outline_confirmed' && updated?.tenderSpecJson.continueAfterOutline === true && updated.workflowRunId) {
-        const claimed = await runtime.projects.beginChainedSections(tenderId, updated.workflowRunId);
-        if (claimed) {
-          runtime.startSections({
-            tenderId,
-            workflowRunId: updated.workflowRunId,
-            mode: 'chained',
-            continueAfter: true,
-          });
-          status = 'generating_sections';
-        }
+      let status: ParseStatus = result.status === 'skipped' ? updated?.parseStatus ?? project.parseStatus : result.status;
+      if (status === 'outline_confirmed' && updated?.workflowRunId) {
+        status = await continueFromLockedOutline(
+          runtime,
+          tenderId,
+          updated.workflowRunId,
+          updated.tenderSpecJson.continueAfterOutline === true,
+        );
       }
       response.json({
         tenderId,
@@ -557,6 +809,15 @@ export function createTenderRouter(): Router {
       const project = await runtime.projects.get(tenderId);
       if (!project) {
         throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      if (project.parseStatus === 'outline_confirmed' || project.parseStatus === 'awaiting_template_review') {
+        const bound = await bindProjectTemplates(
+          { tenderId, workflowRunId: project.workflowRunId ?? '' },
+          { projects: runtime.projects, storage: runtime.storage },
+        );
+        if (bound.status !== 'templates_ready') {
+          throw new TenderHttpError('母版尚未就绪。请先确认切片归属和文末顺序，再生成正文。', 409, 'TEMPLATES_NOT_READY');
+        }
       }
       const workflowRunId = createWorkflowRunId();
       const claimed = await runtime.projects.beginManualSections(tenderId, workflowRunId);
@@ -710,6 +971,180 @@ export function createTenderRouter(): Router {
     }
   });
 
+  router.post('/:tenderId/deliverables/:deliverableId/slots/:slotKey/candidates', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const deliverableId = String(request.params.deliverableId ?? '');
+      const slotKey = String(request.params.slotKey ?? '');
+      const slot = await generateSlotCandidates(
+        { tenderId, deliverableId, slotKey },
+        { projects: runtime.projects, env: runtime.env, ragflow: runtime.ragflow },
+      );
+      response.json({ tenderId, deliverableId, slot });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.post('/:tenderId/deliverables/:deliverableId/slots/:slotKey/selection', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const candidateId = typeof request.body?.candidateId === 'string' ? request.body.candidateId : '';
+      if (candidateId.trim() === '') {
+        throw new TenderHttpError('请选择一条候选。', 400, 'CANDIDATE_REQUIRED');
+      }
+      await selectSlotCandidate({
+        tenderId,
+        deliverableId: String(request.params.deliverableId ?? ''),
+        slotKey: String(request.params.slotKey ?? ''),
+        candidateId,
+      }, runtime.projects);
+      response.json({ tenderId, status: 'selected' });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.put('/:tenderId/deliverables/:deliverableId/slots/:slotKey/text', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const markdown = typeof request.body?.markdown === 'string' ? request.body.markdown : '';
+      await saveSlotText({
+        tenderId: String(request.params.tenderId ?? ''),
+        deliverableId: String(request.params.deliverableId ?? ''),
+        slotKey: String(request.params.slotKey ?? ''),
+        markdown,
+      }, runtime.projects);
+      response.json({ tenderId: String(request.params.tenderId ?? ''), status: 'selected' });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.get('/:tenderId/original', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project?.originalObjectKey) {
+        throw new TenderHttpError('没有找到招标书原件。', 404, 'TENDER_NOT_FOUND');
+      }
+      const bytes = await runtime.storage.getObject(project.originalObjectKey);
+      const filename = project.originalFilename || '招标书.docx';
+      response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+      response.send(bytes);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.get('/:tenderId/deliverables/:deliverableId/template', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const deliverableId = String(request.params.deliverableId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      const deliverable = project?.tenderSpecJson.deliverables?.find((item) => item.deliverableId === deliverableId);
+      const objectKey = deliverable?.templateSpec?.baseTemplateObjectKey;
+      if (!project || !objectKey) {
+        throw new TenderHttpError('这份应答书还没有母版。', 404, 'TEMPLATE_NOT_FOUND');
+      }
+      let bytes = await runtime.storage.getObject(objectKey);
+      const chosen = (deliverable.contentSlots ?? []).filter((slot) => (slot.selectedMarkdown ?? '').trim() !== '');
+      if (chosen.length > 0 && deliverable.templateSpec) {
+        const filled = await fillMasterDocx(
+          bytes,
+          deliverable.templateSpec,
+          chosen.map((slot) => ({
+            sectionId: slot.sectionId,
+            nodeId: slot.sectionId,
+            title: slot.title,
+            markdown: slot.selectedMarkdown ?? '',
+          })),
+        );
+        bytes = filled.docx;
+      }
+      const filename = `母版-${deliverable.tabTitle || deliverableId}.docx`;
+      response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+      response.send(bytes);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.post('/:tenderId/segments/:segmentId', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const segmentId = String(request.params.segmentId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project?.workflowRunId) {
+        throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      const ignore = request.body?.ignore === true;
+      const deliverableId = typeof request.body?.deliverableId === 'string' ? request.body.deliverableId : undefined;
+      if (!ignore && !deliverableId) {
+        throw new TenderHttpError('请指定这一片归到哪一册，或标成忽略。', 400, 'SEGMENT_TARGET_REQUIRED');
+      }
+      const result = await classifySegment(
+        { tenderId, workflowRunId: project.workflowRunId, segmentId, deliverableId, ignore },
+        { projects: runtime.projects, storage: runtime.storage },
+      );
+      if (result.status === 'skipped') {
+        throw new TenderHttpError('没有找到这一片格式切片。', 404, 'SEGMENT_NOT_FOUND');
+      }
+      response.json({ tenderId, status: result.status });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.post('/:tenderId/deliverables/:deliverableId/tail', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const deliverableId = String(request.params.deliverableId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project?.workflowRunId) {
+        throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      const result = await confirmTailOrder(
+        { tenderId, workflowRunId: project.workflowRunId, deliverableId },
+        { projects: runtime.projects, storage: runtime.storage },
+      );
+      if (result.status === 'skipped') {
+        throw new TenderHttpError('没有找到这一册，或当前不能确认文末顺序。', 409, 'TAIL_NOT_READY');
+      }
+      response.json({ tenderId, deliverableId, status: result.status });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.get('/:tenderId/segments/:segmentId/docx', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const segmentId = String(request.params.segmentId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      const segment = project?.tenderSpecJson.pendingSegments?.find((item) => item.id === segmentId);
+      const objectKey = segment?.objectKey;
+      if (!project || !objectKey || !objectKey.startsWith(`sources/${tenderId}/extracted_templates/`)) {
+        throw new TenderHttpError('没有找到这一片格式切片。', 404, 'SEGMENT_NOT_FOUND');
+      }
+      const bytes = await runtime.storage.getObject(objectKey);
+      response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(`${segment.volumeTitle || segmentId}.docx`)}`);
+      response.send(bytes);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
   router.get('/:tenderId/deliverables/:deliverableId/docx', async (request, response) => {
     try {
       const runtime = getTenderRuntime();
@@ -761,6 +1196,409 @@ export function createTenderRouter(): Router {
             }
           : undefined,
       });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  /** 人工修正、勾选启用/忽略、删除或新增招标基础信息与要求/评分/表格清单。 */
+  router.put('/:tenderId/spec', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project) {
+        throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      const prev = project.tenderSpecJson;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+
+      const metaInput = (body.projectMeta && typeof body.projectMeta === 'object'
+        ? body.projectMeta
+        : {}) as Record<string, unknown>;
+      const projectMeta: TenderSpecJson['projectMeta'] = {
+        projectName: typeof metaInput.projectName === 'string'
+          ? (metaInput.projectName.trim() || null)
+          : prev.projectMeta.projectName,
+        tenderNo: typeof metaInput.tenderNo === 'string'
+          ? (metaInput.tenderNo.trim() || null)
+          : prev.projectMeta.tenderNo,
+        bidDeadline: typeof metaInput.bidDeadline === 'string'
+          ? (metaInput.bidDeadline.trim() || null)
+          : prev.projectMeta.bidDeadline,
+        volumeHints: prev.projectMeta.volumeHints,
+      };
+
+      const prevRules = new Map(prev.disqualificationRules.map((item) => [item.ruleId, item]));
+      const disqualificationRules: DisqualificationRule[] = Array.isArray(body.rules)
+        ? body.rules.flatMap((entry) => {
+            if (!entry || typeof entry !== 'object') {
+              return [];
+            }
+            const row = entry as Record<string, unknown>;
+            const summary = typeof row.summary === 'string' ? row.summary.trim() : '';
+            if (summary === '') {
+              return [];
+            }
+            const id = typeof row.id === 'string' && row.id.trim() !== ''
+              ? row.id.trim()
+              : `RULE-MAN-${randomUUID().slice(0, 6)}`;
+            const old = prevRules.get(id);
+            const severity = row.severity === 'blocking' || row.severity === 'high' || row.severity === 'medium'
+              ? row.severity
+              : (old?.severity ?? 'blocking');
+            return [{
+              ruleId: id,
+              summary,
+              severity,
+              sectionId: old?.sectionId ?? 'manual',
+              sectionTitle: typeof row.sectionTitle === 'string' ? row.sectionTitle.trim() : (old?.sectionTitle ?? '人工补充'),
+              sourceQuote: typeof row.sourceQuote === 'string' ? row.sourceQuote.trim() : (old?.sourceQuote ?? ''),
+              matchStatus: old?.matchStatus ?? 'unverified',
+              ragflowRefs: old?.ragflowRefs ?? [],
+              enabled: row.enabled !== false,
+            }];
+          })
+        : prev.disqualificationRules;
+
+      const prevScoring = new Map(prev.scoringMatrix.items.map((item) => [item.itemId, item]));
+      const scoringItems: ScoringItem[] = Array.isArray(body.scoring)
+        ? body.scoring.flatMap((entry) => {
+            if (!entry || typeof entry !== 'object') {
+              return [];
+            }
+            const row = entry as Record<string, unknown>;
+            const summary = typeof row.summary === 'string' ? row.summary.trim() : '';
+            if (summary === '') {
+              return [];
+            }
+            const id = typeof row.id === 'string' && row.id.trim() !== ''
+              ? row.id.trim()
+              : `SCORE-MAN-${randomUUID().slice(0, 6)}`;
+            const old = prevScoring.get(id);
+            const dimension = row.dimension === 'commercial' || row.dimension === 'technical' || row.dimension === 'price' || row.dimension === 'other'
+              ? row.dimension
+              : (old?.dimension ?? 'technical');
+            const rawScore = row.maxScore;
+            const maxScore = typeof rawScore === 'number' && Number.isFinite(rawScore)
+              ? rawScore
+              : rawScore === null || rawScore === ''
+                ? null
+                : (old?.maxScore ?? null);
+            return [{
+              itemId: id,
+              item: summary,
+              dimension,
+              maxScore,
+              criteria: typeof row.criteria === 'string' ? row.criteria.trim() : (old?.criteria ?? ''),
+              sectionId: old?.sectionId ?? 'manual',
+              sectionTitle: typeof row.sectionTitle === 'string' ? row.sectionTitle.trim() : (old?.sectionTitle ?? '人工补充'),
+              sourceQuote: typeof row.sourceQuote === 'string' ? row.sourceQuote.trim() : (old?.sourceQuote ?? ''),
+              matchStatus: old?.matchStatus ?? 'unverified',
+              ragflowRefs: old?.ragflowRefs ?? [],
+              enabled: row.enabled !== false,
+            }];
+          })
+        : prev.scoringMatrix.items;
+
+      const prevReqs = new Map(prev.requirements.map((item) => [item.requirementId, item]));
+      const requirements: RequirementItem[] = Array.isArray(body.requirements)
+        ? body.requirements.flatMap((entry) => {
+            if (!entry || typeof entry !== 'object') {
+              return [];
+            }
+            const row = entry as Record<string, unknown>;
+            const summary = typeof row.summary === 'string' ? row.summary.trim() : '';
+            if (summary === '') {
+              return [];
+            }
+            const id = typeof row.id === 'string' && row.id.trim() !== ''
+              ? row.id.trim()
+              : `REQ-MAN-${randomUUID().slice(0, 6)}`;
+            const old = prevReqs.get(id);
+            const category = row.category === 'technical' || row.category === 'commercial' || row.category === 'service' || row.category === 'personnel'
+              ? row.category
+              : (old?.category ?? 'technical');
+            return [{
+              requirementId: id,
+              summary,
+              category,
+              sectionId: old?.sectionId ?? 'manual',
+              sectionTitle: typeof row.sectionTitle === 'string' ? row.sectionTitle.trim() : (old?.sectionTitle ?? '人工补充'),
+              sourceQuote: typeof row.sourceQuote === 'string' ? row.sourceQuote.trim() : (old?.sourceQuote ?? ''),
+              matchStatus: old?.matchStatus ?? 'unverified',
+              ragflowRefs: old?.ragflowRefs ?? [],
+              enabled: row.enabled !== false,
+            }];
+          })
+        : prev.requirements;
+
+      const prevTables = new Map((prev.formatSpec.requiredTables ?? []).map((item) => [item.tableId, item]));
+      const allowedTableTypes = new Set<RequiredTable['tableType']>([
+        'deviation_tech',
+        'deviation_commercial',
+        'scoring_index',
+        'qualification_list',
+        'personnel_list',
+        'equipment_list',
+        'other',
+      ]);
+      const requiredTables: RequiredTable[] = Array.isArray(body.requiredTables)
+        ? body.requiredTables.flatMap((entry) => {
+            if (!entry || typeof entry !== 'object') {
+              return [];
+            }
+            const row = entry as Record<string, unknown>;
+            const tableTitle = typeof row.tableTitle === 'string' ? row.tableTitle.trim() : '';
+            if (tableTitle === '') {
+              return [];
+            }
+            const id = typeof row.tableId === 'string' && row.tableId.trim() !== ''
+              ? row.tableId.trim()
+              : `TBL-MAN-${randomUUID().slice(0, 6)}`;
+            const old = prevTables.get(id);
+            const tableType = typeof row.tableType === 'string' && allowedTableTypes.has(row.tableType as RequiredTable['tableType'])
+              ? (row.tableType as RequiredTable['tableType'])
+              : (old?.tableType ?? 'other');
+            const columns = Array.isArray(row.columns)
+              ? row.columns.map((c) => (typeof c === 'string' ? c.trim() : '')).filter(Boolean)
+              : (old?.columns ?? []);
+            const rowSourceStrategy: RequiredTable['rowSourceStrategy'] = old?.rowSourceStrategy
+              ?? (tableType === 'scoring_index'
+                ? 'from_scoring_matrix'
+                : tableType === 'deviation_tech' || tableType === 'deviation_commercial'
+                  ? 'from_deviation_matrix'
+                  : 'from_ragflow_retrieval');
+            return [{
+              tableId: id,
+              tableTitle,
+              tableType,
+              sourceEvidence: typeof row.sourceEvidence === 'string' ? row.sourceEvidence.trim() : (old?.sourceEvidence ?? ''),
+              isMandatory: row.isMandatory !== false,
+              targetScopeHint: old?.targetScopeHint ?? tableTitle,
+              columns,
+              rowSourceStrategy,
+              confirmed: old?.confirmed ?? true,
+              enabled: row.enabled !== false,
+            }];
+          })
+        : (prev.formatSpec.requiredTables ?? []);
+
+      const nextFormatSpec: TenderSpecJson['formatSpec'] = {
+        ...prev.formatSpec,
+        requiredTables,
+      };
+      const nextSpec: TenderSpecJson = {
+        ...prev,
+        projectMeta,
+        disqualificationRules,
+        scoringMatrix: { items: scoringItems },
+        requirements,
+        formatSpec: nextFormatSpec,
+      };
+      await runtime.projects.updateTenderSpec(tenderId, {
+        projectMeta,
+        disqualificationRules,
+        scoringMatrix: { items: scoringItems },
+        requirements,
+        formatSpec: nextFormatSpec,
+      });
+      response.json({
+        tenderId,
+        tenderSummary: summaryFromSpec(nextSpec),
+        clauses: clausePayload(nextSpec),
+        counts: specCounts(nextSpec),
+      });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  /** 上传用户自有应答模板（.docx），不再自动生成或切分母版。 */
+  router.post('/:tenderId/templates', upload.single('file'), async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project) {
+        throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      const file = request.file;
+      if (!file) {
+        throw new TenderHttpError('请上传 .docx 模板文件。', 400, 'MISSING_FILE');
+      }
+      const checked = checkTenderFile(file.originalname, file.buffer, runtime.env.uploadMaxMb);
+      const templateId = `tpl_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const objectKey = `tenders/${tenderId}/templates/uploaded/${templateId}/${checked.safeName}`;
+      await runtime.storage.putObject(objectKey, file.buffer, checked.contentType);
+      const now = new Date().toISOString();
+      const customName = typeof request.body?.name === 'string' && request.body.name.trim() !== ''
+        ? request.body.name.trim()
+        : checked.safeName.replace(/\.docx$/i, '');
+      const record = {
+        templateId,
+        name: customName,
+        filename: checked.safeName,
+        objectKey,
+        size: file.buffer.length,
+        uploadedAt: now,
+        updatedAt: now,
+      };
+      const next = [...(project.tenderSpecJson.uploadedTemplates ?? []), record];
+      await runtime.projects.saveUploadedTemplates(tenderId, next);
+      response.status(201).json({ tenderId, template: record, templates: next });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.get('/:tenderId/templates/:templateId/docx', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const templateId = String(request.params.templateId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      const template = project?.tenderSpecJson.uploadedTemplates?.find((item) => item.templateId === templateId);
+      if (!project || !template) {
+        throw new TenderHttpError('没有找到这份模板。', 404, 'TEMPLATE_NOT_FOUND');
+      }
+      const bytes = await runtime.storage.getObject(template.objectKey);
+      response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(template.filename)}`);
+      response.send(bytes);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.put('/:tenderId/templates/:templateId/docx', upload.single('file'), async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const templateId = String(request.params.templateId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      const existing = project?.tenderSpecJson.uploadedTemplates ?? [];
+      const target = existing.find((item) => item.templateId === templateId);
+      if (!project || !target) {
+        throw new TenderHttpError('没有找到这份模板。', 404, 'TEMPLATE_NOT_FOUND');
+      }
+      const file = request.file;
+      if (!file) {
+        throw new TenderHttpError('缺少要保存的 .docx 文件。', 400, 'MISSING_FILE');
+      }
+      const checked = checkTenderFile(target.filename, file.buffer, runtime.env.uploadMaxMb);
+      await runtime.storage.putObject(target.objectKey, file.buffer, checked.contentType);
+      const now = new Date().toISOString();
+      const updated = existing.map((item) =>
+        item.templateId === templateId
+          ? { ...item, size: file.buffer.length, updatedAt: now }
+          : item,
+      );
+      await runtime.projects.saveUploadedTemplates(tenderId, updated);
+      response.json({ tenderId, templateId, updatedAt: now, size: file.buffer.length });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.delete('/:tenderId/templates/:templateId', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const templateId = String(request.params.templateId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project) {
+        throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      const next = (project.tenderSpecJson.uploadedTemplates ?? []).filter((item) => item.templateId !== templateId);
+      await runtime.projects.saveUploadedTemplates(tenderId, next);
+      response.json({ tenderId, templates: next });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.post('/:tenderId/knowledge/search', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const query = typeof request.body?.query === 'string' ? request.body.query : '';
+      const datasetIds = Array.isArray(request.body?.datasetIds)
+        ? request.body.datasetIds.filter((item: unknown): item is string => typeof item === 'string' && item.trim() !== '')
+        : undefined;
+      const topK = typeof request.body?.topK === 'number' ? request.body.topK : undefined;
+      const result = await searchKnowledgeBase(
+        { query, datasetIds, topK },
+        { env: runtime.env, ragflow: runtime.ragflow },
+      );
+      response.json(result);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  router.post('/:tenderId/assist/draft', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      const instruction = typeof request.body?.instruction === 'string' ? request.body.instruction : '';
+      const selectedText = typeof request.body?.selectedText === 'string' ? request.body.selectedText : undefined;
+      const clauseText = typeof request.body?.clauseText === 'string' ? request.body.clauseText : undefined;
+      if (!instruction.trim() && !(clauseText?.trim()) && !(selectedText?.trim())) {
+        throw new TenderHttpError('请提供写作要求或选择一条招标要求。', 400, 'ASSIST_PROMPT_EMPTY');
+      }
+      const result = await generateAssistDraft(
+        {
+          instruction,
+          selectedText,
+          clauseText,
+          useKnowledge: request.body?.useKnowledge !== false,
+          spec: project?.tenderSpecJson,
+        },
+        { env: runtime.env, ragflow: runtime.ragflow },
+      );
+      response.json(result);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  /** 三维文档校验：对当前编辑器导出的实时 .docx 执行文字、评分点、表格项校验。 */
+  router.post('/:tenderId/validate', upload.single('file'), async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project) {
+        throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      const useAi = request.body?.useAi === 'true' || request.body?.useAi === true;
+      let docxBytes: Buffer;
+      let filename: string;
+      if (request.file) {
+        const checked = checkTenderFile(request.file.originalname || '应答书.docx', request.file.buffer, runtime.env.uploadMaxMb);
+        docxBytes = request.file.buffer;
+        filename = checked.safeName;
+      } else {
+        const templateId = typeof request.body?.templateId === 'string' ? request.body.templateId.trim() : '';
+        const tpl = templateId
+          ? project.tenderSpecJson.uploadedTemplates?.find((item) => item.templateId === templateId)
+          : project.tenderSpecJson.uploadedTemplates?.[0];
+        if (!tpl) {
+          throw new TenderHttpError('请先上传应答模板，或在编辑器打开文档后再执行校验。', 400, 'MISSING_FILE');
+        }
+        docxBytes = await runtime.storage.getObject(tpl.objectKey);
+        filename = tpl.filename;
+      }
+      const report = await validateResponseDocx({
+        docxBytes,
+        filename,
+        spec: project.tenderSpecJson,
+        useAi,
+        env: runtime.env,
+      });
+      await runtime.projects.saveLastValidation(tenderId, report).catch(() => undefined);
+      response.json(report);
     } catch (error) {
       sendError(response, error);
     }

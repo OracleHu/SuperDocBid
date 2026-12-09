@@ -21,6 +21,8 @@ test('时间线结果不因单独执行或连续执行改变说法', () => {
     '步骤二已完成。需求 4 条，评分项 2 条，废标条款 1 条。',
   );
   assert.match(step3DraftResult({ total: 8, negativeCount: 1, pendingCount: 3 }), /待确认。共 8 条/);
+  assert.match(step3DraftResult({ total: 56, negativeCount: 0, pendingCount: 0 }), /没有待选择的条目，正在锁定/);
+  assert.doesNotMatch(step3DraftResult({ total: 56, negativeCount: 0, pendingCount: 0 }), /请在卡片上逐条选择/);
   assert.equal(step3LockedResult({ total: 8, negativeCount: 1 }), '步骤三已完成。偏离表已锁定，共 8 条，负偏离 1 条。');
   assert.match(step4DraftResult({ reviewCount: 2 }), /还有 2 条需要确认/);
   assert.match(step4DraftResult({ reviewCount: 0 }), /锁定目录/);

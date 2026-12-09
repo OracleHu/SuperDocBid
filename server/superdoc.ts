@@ -408,7 +408,7 @@ export function createSuperdocApi(
     };
     const missing = capabilities.find((capability) => !supported[capability]);
     if (missing) {
-      throw new Error(`当前 SuperDoc 文档句柄不支持所需写入 API：${missing}。`);
+      throw new Error(`当前文档暂时不能写入：${missing}。`);
     }
 
     return document as WritableSuperdocDocument;
@@ -800,7 +800,7 @@ export function createSuperdocApi(
         throw new Error('文档句柄不存在或已关闭。');
       }
       if (!entry.document.save) {
-        throw new Error('当前 SuperDoc 文档句柄不支持保存 API。');
+        throw new Error('当前文档暂时不能保存。');
       }
 
       const absoluteOutputPath = path.resolve(outputPath);

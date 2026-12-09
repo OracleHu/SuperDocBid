@@ -100,6 +100,7 @@ export interface TenderRuntime {
   env: TenderEnv;
   projects: ProjectStore;
   storage: ObjectStorage;
+  ragflow: RagflowClient;
   trigger: (input: ParseTenderInput) => void;
   startExtract: (input: ExtractRequirementsInput) => void;
   startDeviation: (input: DeviationReviewInput) => void;
@@ -127,7 +128,22 @@ function createRuntime(): TenderRuntime {
   });
   const deps = { env, projects, storage, docling };
   const ragflow = new RagflowClient(env.ragflow);
-  const deviationDeps = { env, projects, storage };
+  const outlineStarter: { current?: (input: OutlineStepInput) => void } = {};
+  const deviationDeps = {
+    env,
+    projects,
+    storage,
+    onDeviationConfirmed: async (confirmed: { tenderId: string; workflowRunId: string }) => {
+      const claimed = await projects.beginChainedOutline(confirmed.tenderId, confirmed.workflowRunId);
+      if (claimed) {
+        outlineStarter.current?.({
+          tenderId: confirmed.tenderId,
+          workflowRunId: confirmed.workflowRunId,
+          mode: 'chained',
+        });
+      }
+    },
+  };
   const extractDeps = { env, projects, storage, ragflow };
   const parseStep = createStep({
     id: 'parse-tender',
@@ -140,13 +156,15 @@ function createRuntime(): TenderRuntime {
         return parsed;
       }
       try {
+        // 以人为主模式：上传招标书后自动完成解析（Step 1）与基础要求/评分/表格提取（Step 2），
+        // 提取完成后即停在 requirements_extracted，交由操作人上传模板、编辑并按需校验。
         await runFromExtract(
           {
             tenderId: inputData.tenderId,
             workflowRunId: inputData.workflowRunId,
             parsedObjectKey: parsed.parsedObjectKey,
             mode: 'chained',
-            stopAfterStep2: false,
+            stopAfterStep2: true,
           },
           { extract: extractDeps, deviation: deviationDeps },
         );
@@ -251,6 +269,7 @@ function createRuntime(): TenderRuntime {
         .catch(() => undefined);
     });
   };
+  outlineStarter.current = startOutline;
 
   const startDeviation = (input: DeviationReviewInput): void => {
     void deviationWorkflow
@@ -346,7 +365,7 @@ function createRuntime(): TenderRuntime {
     });
   };
 
-  return { env, projects, storage, trigger, startExtract, startDeviation, resumeDeviation, startOutline, chooseOutline, startSections, startAssemble, startExport };
+  return { env, projects, storage, ragflow, trigger, startExtract, startDeviation, resumeDeviation, startOutline, chooseOutline, startSections, startAssemble, startExport };
 }
 
 function workflowFailure(error: unknown): { code: string; message: string } {

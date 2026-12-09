@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import {
   SuperDocEditor,
   type DocumentMode,
@@ -16,10 +16,12 @@ import { toErrorMessage } from '../lib/errors';
 const props = defineProps<{
   document: File | null;
   documentMode: DocumentMode;
+  viewOnly?: boolean;
 }>();
 
 const emit = defineEmits<{
   ready: [instance: SuperDocInstance];
+  'editor-update': [];
   'content-error': [message: string];
   exception: [message: string];
 }>();
@@ -51,6 +53,19 @@ const EDITOR_UI: SuperDocUIConfig = {
   },
   search: true,
 };
+
+const editorUi = computed<SuperDocUIConfig>(() => (
+  props.viewOnly
+    ? {
+        toolbar: {
+          items: { left: [], center: [], right: ['search', 'zoom'] },
+          overflow: 'visible',
+          responsiveTo: 'container',
+        },
+        search: true,
+      }
+    : EDITOR_UI
+));
 
 const editorRef = ref<SuperDocEditorExpose | null>(null);
 
@@ -93,9 +108,10 @@ defineExpose({ getInstance });
     :document="props.document"
     :document-mode="props.documentMode"
     :user="EDITOR_USER"
-    :ui="EDITOR_UI"
+    :ui="editorUi"
     contained
     @ready="handleReady"
+    @editor-update="emit('editor-update')"
     @content-error="handleContentError"
     @exception="handleException"
   >

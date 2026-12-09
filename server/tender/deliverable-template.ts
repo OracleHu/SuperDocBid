@@ -5,6 +5,7 @@
  */
 import JSZip from 'jszip';
 import { planDeliverables } from './export-docx';
+import { fillBookmarkText } from './template-docx';
 import type {
   BidDeliverable,
   ExportHold,
@@ -66,6 +67,13 @@ export function assignSegmentsToDeliverables<
   for (const item of deliverables) {
     assigned.set(item.deliverableId, []);
   }
+  const whole = segments.length === 1 ? segments[0] : undefined;
+  if (whole && isWholeResponseTemplate(whole.volumeTitle ?? '') && deliverables.length > 0) {
+    for (const item of deliverables) {
+      assigned.get(item.deliverableId)?.push(whole);
+    }
+    return { assigned, unmatched: [] };
+  }
   const unmatched: TSegment[] = [];
   for (const segment of segments) {
     const matches = deliverables.filter((item) => segmentMatches(segment, item));
@@ -89,10 +97,27 @@ function segmentMatches(
     return true;
   }
   const title = segment.volumeTitle?.trim() ?? '';
-  if (title.length < 2) {
-    return false;
+  if (title.length >= 2 && (deliverable.title === title || deliverable.title.includes(title) || title.includes(deliverable.title))) {
+    return true;
   }
-  return deliverable.title === title || deliverable.title.includes(title);
+  const segmentKind = volumeKind(title);
+  const deliverableKind = volumeKind(deliverable.title);
+  return segmentKind !== undefined && segmentKind === deliverableKind;
+}
+
+function isWholeResponseTemplate(title: string): boolean {
+  const line = title.replace(/\s+/g, '');
+  return /^(?:第[0-9一二三四五六七八九十]+部分)?(?:投标文件格式|应答文件格式|响应文件格式)(?:\d{1,4})?$/.test(line);
+}
+
+function volumeKind(title: string): '商务' | '技术' | '报价' | undefined {
+  const kinds = [
+    ['报价', /报价|价格/],
+    ['技术', /技术/],
+    ['商务', /商务/],
+  ] as const;
+  const hits = kinds.filter(([, pattern]) => pattern.test(title));
+  return hits.length === 1 ? hits[0][0] : undefined;
 }
 
 export function hasStep5MappingImpact(
@@ -300,6 +325,13 @@ export async function fillMasterDocx(
   const titles = spec.requiredTables.map((table) => table.title);
   const choiceWarnings: string[] = [];
   const missingRequired: string[] = [];
+  for (const [sectionId, bookmarkName] of Object.entries(spec.sectionBlockMap)) {
+    const section = sections.find((item) => item.sectionId === sectionId || item.nodeId === sectionId);
+    if (!section) {
+      continue;
+    }
+    xml = fillBookmarkText(xml, bookmarkName, stripNamedTables(section.markdown, titles));
+  }
   for (const slot of spec.slots) {
     const token = `{{SLOT:${slot.slotKey}}}`;
     if (!xml.includes(token)) {

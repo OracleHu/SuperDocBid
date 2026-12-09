@@ -38,6 +38,9 @@ export function step3DraftResult(input: {
   errorMessage?: string;
 }): string {
   const notice = input.errorMessage ? `${input.errorMessage}\n\n` : '';
+  if (input.pendingCount === 0) {
+    return `${notice}步骤三偏离草案已生成。共 ${input.total} 条，负偏离 ${input.negativeCount} 条，待决策 0 条。没有待选择的条目，正在锁定。`;
+  }
   return `${notice}步骤三偏离草案已生成，待确认。共 ${input.total} 条，负偏离 ${input.negativeCount} 条，待决策 ${input.pendingCount} 条。请在卡片上逐条选择。`;
 }
 

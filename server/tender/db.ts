@@ -11,15 +11,18 @@ import {
   type AttachmentAssemblySummary,
   type AttachmentStatus,
   type BidDeliverable,
+  type ContentSlotState,
   type DeliverableCheckReport,
   type DeliverableIsolation,
   type DeliverableTabStatus,
   type DeliverableVolumeType,
+  type DocxValidationReport,
   type ExportHold,
   type FormatSegment,
   type TemplateFailureRecord,
   type TemplateSpec,
   type TenderFormatFacts,
+  type UploadedTemplateRecord,
   type ExportBatch,
   type ClassifiedNote,
   type ContentRole,
@@ -129,6 +132,7 @@ function asSpec(value: unknown): TenderSpecJson {
       medium: typeof format?.medium === 'string' ? format.medium : null,
       notes: asArray(format?.notes, (item) => (typeof item === 'string' ? item : undefined)),
       anchors: asArray(format?.anchors, asAnchor),
+      requiredTables: asRequiredTables(format?.requiredTables),
     },
     scoringMatrix: {
       items: asArray(scoring?.items, asScoringItem),
@@ -158,7 +162,46 @@ function asSpec(value: unknown): TenderSpecJson {
     exportBatch: asExportBatch(record.exportBatch),
     deliverables: asDeliverables(record.deliverables),
     exportHold: asExportHold(record.exportHold),
+    pendingSegments: asFormatSegments(record.pendingSegments),
+    uploadedTemplates: asUploadedTemplates(record.uploadedTemplates),
+    lastValidation: asValidationReport(record.lastValidation),
   };
+}
+
+function asUploadedTemplates(value: unknown): UploadedTemplateRecord[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const items = value.flatMap((item) => {
+    const record = asRecord(item);
+    if (
+      !record
+      || typeof record.templateId !== 'string'
+      || typeof record.objectKey !== 'string'
+      || typeof record.filename !== 'string'
+    ) {
+      return [];
+    }
+    return [{
+      templateId: record.templateId,
+      name: typeof record.name === 'string' && record.name.trim() !== '' ? record.name : record.filename,
+      filename: record.filename,
+      objectKey: record.objectKey,
+      size: typeof record.size === 'number' ? record.size : 0,
+      uploadedAt: typeof record.uploadedAt === 'string' ? record.uploadedAt : '',
+      updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : '',
+    }];
+  });
+  return items;
+}
+
+function asValidationReport(value: unknown): DocxValidationReport | undefined {
+  const record = asRecord(value);
+  const summary = asRecord(record?.summary);
+  if (!record || !summary || typeof record.checkedAt !== 'string') {
+    return undefined;
+  }
+  return record as unknown as DocxValidationReport;
 }
 
 function asStructureMode(value: unknown): TenderSpecJson['structureMode'] {
@@ -293,7 +336,43 @@ function asDeliverable(value: unknown): BidDeliverable | undefined {
     attachmentBindings: Array.isArray(record.attachmentBindings)
       ? record.attachmentBindings.filter((item): item is string => typeof item === 'string')
       : undefined,
+    contentSlots: asContentSlots(record.contentSlots),
   };
+}
+
+function asContentSlots(value: unknown): BidDeliverable['contentSlots'] {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const slots = value.flatMap((item) => {
+    const record = asRecord(item);
+    if (!record || typeof record.slotKey !== 'string' || typeof record.sectionId !== 'string') {
+      return [];
+    }
+    const status: ContentSlotState['status'] = record.status === 'choosing' || record.status === 'selected' || record.status === 'empty'
+      ? record.status
+      : 'empty';
+    const candidates = Array.isArray(record.candidates)
+      ? record.candidates.flatMap((candidate) => {
+          const row = asRecord(candidate);
+          if (!row || typeof row.candidateId !== 'string' || typeof row.markdown !== 'string' || row.markdown.trim() === '') {
+            return [];
+          }
+          return [{ candidateId: row.candidateId, markdown: row.markdown }];
+        })
+      : [];
+    const slot: ContentSlotState = {
+      slotKey: record.slotKey,
+      sectionId: record.sectionId,
+      title: typeof record.title === 'string' ? record.title : record.slotKey,
+      status,
+      candidates,
+      selectedCandidateId: typeof record.selectedCandidateId === 'string' ? record.selectedCandidateId : undefined,
+      selectedMarkdown: typeof record.selectedMarkdown === 'string' ? record.selectedMarkdown : undefined,
+    };
+    return [slot];
+  });
+  return slots.length > 0 ? slots : undefined;
 }
 
 function asExportHold(value: unknown): ExportHold | undefined {
@@ -344,6 +423,10 @@ function asFormatSegments(value: unknown): FormatSegment[] | undefined {
       volumeCode: typeof record.volumeCode === 'string' ? record.volumeCode : undefined,
       volumeTitle: typeof record.volumeTitle === 'string' ? record.volumeTitle : undefined,
       suggestedVolumeType: typeof record.suggestedVolumeType === 'string' ? record.suggestedVolumeType : undefined,
+      deliverableId: typeof record.deliverableId === 'string' ? record.deliverableId : undefined,
+      objectKey: typeof record.objectKey === 'string' ? record.objectKey : undefined,
+      humanVerified: record.humanVerified === true ? true : undefined,
+      ignored: record.ignored === true ? true : undefined,
     }];
   });
 }
@@ -561,6 +644,7 @@ function asRequiredTables(value: unknown): RequiredTable[] {
       columns: record.columns.filter((column): column is string => typeof column === 'string'),
       rowSourceStrategy: strategy as RequiredTable['rowSourceStrategy'],
       confirmed: record.confirmed === true,
+      enabled: record.enabled === false ? false : true,
     };
   });
 }
@@ -649,6 +733,7 @@ function asRule(value: unknown): DisqualificationRule | undefined {
     severity: severity === 'blocking' || severity === 'high' || severity === 'medium' ? severity : 'medium',
     matchStatus: asMatchStatus(matchStatus),
     ragflowRefs: asRefs(record.ragflowRefs),
+    enabled: record.enabled === false ? false : true,
   };
 }
 
@@ -671,6 +756,7 @@ function asScoringItem(value: unknown): ScoringMatrix['items'][number] | undefin
     criteria: asString(record.criteria),
     matchStatus: asMatchStatus(matchStatus),
     ragflowRefs: asRefs(record.ragflowRefs),
+    enabled: record.enabled === false ? false : true,
   };
 }
 
@@ -691,6 +777,7 @@ function asRequirement(value: unknown): RequirementItem | undefined {
       : 'technical',
     matchStatus: asMatchStatus(matchStatus),
     ragflowRefs: asRefs(record.ragflowRefs),
+    enabled: record.enabled === false ? false : true,
   };
 }
 
@@ -786,6 +873,8 @@ const PARSE_STATUSES: readonly ParseStatus[] = [
   'planning_bid_structure',
   'awaiting_outline_review',
   'outline_confirmed',
+  'awaiting_template_review',
+  'templates_ready',
   'outline_failed',
   'generating_sections',
   'sections_drafted',
@@ -813,7 +902,9 @@ const PARSE_STATUS_COMMENT = [
   'aborted_by_user：人工审阅后终止当前投标流程',
   'planning_bid_structure：正在规划投标文件目录',
   'awaiting_outline_review：目录草案已挂起，等待逐条确认结构、缺口或证照',
-  'outline_confirmed：目录已锁定，可进入下一步',
+  'outline_confirmed：目录已锁定，进入母版绑定',
+  'awaiting_template_review：母版待确认，切片归属或文末顺序还没放行',
+  'templates_ready：各册母版已就绪，可进入正文',
   'outline_failed：目录规划失败',
   'generating_sections：正在生成分章节正文',
   'sections_drafted：章节正文草稿已生成，可进入证照组装',
@@ -1576,6 +1667,70 @@ export class ProjectStore {
     return (result.rowCount ?? 0) > 0;
   }
 
+  async saveUploadedTemplates(tenderId: string, templates: UploadedTemplateRecord[]): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET tender_spec_json = COALESCE(tender_spec_json, '{}'::jsonb) || jsonb_build_object(
+             'uploadedTemplates', $2::jsonb
+           ),
+           updated_at = now()
+       WHERE id = $1`,
+      [tenderId, JSON.stringify(templates)],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async saveLastValidation(tenderId: string, report: DocxValidationReport): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET tender_spec_json = COALESCE(tender_spec_json, '{}'::jsonb) || jsonb_build_object(
+             'lastValidation', $2::jsonb
+           ),
+           updated_at = now()
+       WHERE id = $1`,
+      [tenderId, JSON.stringify(report)],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /** 人工修正、勾选、删补招标基础信息与要求/评分/表格清单。 */
+  async updateTenderSpec(
+    tenderId: string,
+    update: {
+      projectMeta: TenderSpecJson['projectMeta'];
+      disqualificationRules: DisqualificationRule[];
+      scoringMatrix: ScoringMatrix;
+      requirements: RequirementItem[];
+      formatSpec: TenderSpecJson['formatSpec'];
+    },
+  ): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET project_name = $2,
+           tender_no = $3,
+           tender_spec_json = COALESCE(tender_spec_json, '{}'::jsonb) || jsonb_build_object(
+             'projectMeta', $4::jsonb,
+             'disqualificationRules', $5::jsonb,
+             'scoringMatrix', $6::jsonb,
+             'requirements', $7::jsonb,
+             'formatSpec', $8::jsonb
+           ),
+           updated_at = now()
+       WHERE id = $1`,
+      [
+        tenderId,
+        update.projectMeta.projectName,
+        update.projectMeta.tenderNo,
+        JSON.stringify(update.projectMeta),
+        JSON.stringify(update.disqualificationRules),
+        JSON.stringify(update.scoringMatrix),
+        JSON.stringify(update.requirements),
+        JSON.stringify(update.formatSpec),
+      ],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
   /** 有分册因未绑定模板被跳过时，写回已导出的指针，并把项目退回导出前可再次发起的状态。 */
   async holdBatchExport(update: {
     tenderId: string;
@@ -1775,6 +1930,34 @@ export class ProjectStore {
     };
   }
 
+  async latestUpdated(): Promise<
+    | { id: string; originalFilename: string; parseStatus: ParseStatus; updatedAt: string }
+    | undefined
+  > {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      id: string;
+      original_filename: string;
+      parse_status: string;
+      updated_at: Date | string;
+    }>(
+      `SELECT id, original_filename, parse_status, updated_at
+       FROM ${this.table()}
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    );
+    const row = result.rows[0];
+    if (!row) {
+      return undefined;
+    }
+    return {
+      id: row.id,
+      originalFilename: row.original_filename,
+      parseStatus: asStatus(row.parse_status),
+      updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
+    };
+  }
+
   async beginChainedSections(tenderId: string, workflowRunId: string): Promise<boolean> {
     const result = await this.pool.query(
       `UPDATE ${this.table()}
@@ -1785,8 +1968,58 @@ export class ProjectStore {
            updated_at = now()
        WHERE id = $1
          AND workflow_run_id = $2
-         AND parse_status = 'outline_confirmed'`,
+         AND parse_status IN ('outline_confirmed', 'templates_ready')`,
       [tenderId, workflowRunId],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async saveContentSlots(tenderId: string, deliverableId: string, slots: NonNullable<BidDeliverable['contentSlots']>): Promise<boolean> {
+    const project = await this.get(tenderId);
+    if (!project) {
+      return false;
+    }
+    const deliverables = (project.tenderSpecJson.deliverables ?? []).map((item) => (
+      item.deliverableId === deliverableId ? { ...item, contentSlots: slots } : item
+    ));
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET tender_spec_json = jsonb_set(COALESCE(tender_spec_json, '{}'::jsonb), '{deliverables}', $2::jsonb, true),
+           updated_at = now()
+       WHERE id = $1`,
+      [tenderId, JSON.stringify(deliverables)],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async markTemplatePhase(update: {
+    tenderId: string;
+    workflowRunId: string;
+    status: 'awaiting_template_review' | 'templates_ready';
+    deliverables: BidDeliverable[];
+    pendingSegments: FormatSegment[];
+  }): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET parse_status = $3,
+           error_code = NULL,
+           error_message = NULL,
+           tender_spec_json = COALESCE(tender_spec_json, '{}'::jsonb) || jsonb_build_object(
+             'deliverables', $4::jsonb,
+             'pendingSegments', $5::jsonb
+           ),
+           run_progress_json = NULL,
+           updated_at = now()
+       WHERE id = $1
+         AND workflow_run_id = $2
+         AND parse_status IN ('outline_confirmed', 'awaiting_template_review', 'templates_ready')`,
+      [
+        update.tenderId,
+        update.workflowRunId,
+        update.status,
+        JSON.stringify(update.deliverables),
+        JSON.stringify(update.pendingSegments),
+      ],
     );
     return (result.rowCount ?? 0) > 0;
   }
@@ -1993,6 +2226,26 @@ export class ProjectStore {
     return `${this.schema}.section_drafts`;
   }
 
+  private async alignDraftColumns(drafts: string): Promise<void> {
+    const schema = this.schema.replace(/[^a-zA-Z0-9_]/g, '');
+    await this.pool.query(
+      `DO $$
+       BEGIN
+         IF EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_schema = '${schema}' AND table_name = 'section_drafts' AND column_name = 'markdown_content'
+         ) AND NOT EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_schema = '${schema}' AND table_name = 'section_drafts' AND column_name = 'markdown'
+         ) THEN
+           ALTER TABLE ${drafts} RENAME COLUMN markdown_content TO markdown;
+         END IF;
+       END $$`,
+    );
+    await this.pool.query(`ALTER TABLE ${drafts} ADD COLUMN IF NOT EXISTS markdown TEXT`);
+    await this.pool.query(`ALTER TABLE ${drafts} ADD COLUMN IF NOT EXISTS word_count INT NOT NULL DEFAULT 0`);
+  }
+
   private async ensureSectionTables(): Promise<void> {
     await this.ensureSchema();
     const sections = this.sectionTable();
@@ -2032,6 +2285,7 @@ export class ProjectStore {
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       )
     `);
+    await this.alignDraftColumns(drafts);
     await this.pool.query(
       `COMMENT ON TABLE ${sections} IS '步骤五章节主记录。id 为项目编号加章节节点。status 取 pending、generating、drafted、failed。'`,
     );

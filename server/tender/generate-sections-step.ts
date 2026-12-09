@@ -484,7 +484,13 @@ async function buildSectionTables(
   const tableMissingWarnings: string[] = [];
   const warnings: string[] = [];
   const projectId = section.id.slice(0, Math.max(0, section.id.length - section.nodeId.length - 1));
+  const masterTableTitles = new Set(
+    (spec.deliverables ?? []).flatMap((item) => item.templateSpec?.requiredTables.map((table) => table.title) ?? []),
+  );
   for (const table of section.requiredTables) {
+    if (masterTableTitles.has(table.tableTitle)) {
+      continue;
+    }
     if (table.rowSourceStrategy === 'from_deviation_matrix') {
       blocks.push(renderDeviationTable(table, spec));
       continue;
@@ -628,6 +634,42 @@ function heuristicDraft(section: FlatSection, pack: SectionContext): { markdown:
       tableMissingWarnings: [],
     },
   };
+}
+
+const OptionsSchema = z.object({
+  options: z.array(z.object({ markdownContent: z.string().min(1) })).min(1),
+});
+
+/** 检索一次，再让模型给出最多三条可选用的正文。 */
+export async function proposeSectionOptions(
+  spec: TenderSpecJson,
+  section: FlatSection,
+  deps: GenerateSectionsDeps,
+): Promise<string[]> {
+  const pack = await assembleContext(deps, spec, section, '给出三种不同写法。');
+  if (!deps.completeSection && deps.env.summaryModel.provider === 'none') {
+    return [heuristicDraft(section, pack).markdown];
+  }
+  const prompt = [
+    '为这一章给出 3 条可选用的投标正文，写法要有区别。',
+    '只返回 JSON：{"options":[{"markdownContent":"正文"}]}。不要重复章节标题。',
+    '不得编造资质编号、合同金额或人员证书。',
+    sectionPrompt(section, pack, '').replace(/^为这一章写投标正文。\n/, ''),
+  ].join('\n');
+  const raw = await withTimeout(
+    deps.completeSection ? deps.completeSection(prompt) : completeWithAgent(deps.env, prompt),
+    deps.env.step5.timeoutMs,
+  );
+  const parsed = parseModelJson(sanitizeModelText(raw));
+  try {
+    const options = OptionsSchema.parse(parsed).options
+      .map((item) => item.markdownContent.trim())
+      .filter((item) => item !== '');
+    return [...new Set(options)].slice(0, 3);
+  } catch {
+    const one = ModelSchema.parse(parsed).markdownContent.trim();
+    return one === '' ? [] : [one];
+  }
 }
 
 function sectionPrompt(section: FlatSection, pack: SectionContext, previousError: string): string {

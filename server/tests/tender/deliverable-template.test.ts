@@ -54,6 +54,40 @@ test('package and volume titles stay on the tender volume, not the prose around 
   assert.equal(packageCodeOf('说明里包含1处分包1要求', 3), 'VOL-4');
 });
 
+test('商务、技术和报价切片按册类归入对应母版', () => {
+  const { assigned, unmatched } = assignSegmentsToDeliverables(
+    [
+      { id: 'biz', volumeTitle: '第一部分 商务部分' },
+      { id: 'tech', volumeTitle: '第二部分 技术部分' },
+      { id: 'price', volumeTitle: '第三部分 报价部分' },
+    ],
+    [
+      { deliverableId: 'biz-doc', packageCode: 'VOL-1', title: '商务响应文件', volumeType: 'commercial' },
+      { deliverableId: 'tech-doc', packageCode: 'VOL-2', title: '技术与服务方案', volumeType: 'technical' },
+      { deliverableId: 'price-doc', packageCode: 'VOL-3', title: '报价文件', volumeType: 'price' },
+    ],
+  );
+  assert.deepEqual(assigned.get('biz-doc')?.map((item) => item.id), ['biz']);
+  assert.deepEqual(assigned.get('tech-doc')?.map((item) => item.id), ['tech']);
+  assert.deepEqual(assigned.get('price-doc')?.map((item) => item.id), ['price']);
+  assert.equal(unmatched.length, 0);
+});
+
+test('一整套投标文件格式套到每一册，对不上的其他切片仍不归册', () => {
+  const { assigned, unmatched } = assignSegmentsToDeliverables(
+    [{ id: 'format', volumeTitle: '第五部分 投标文件格式' }],
+    [
+      { deliverableId: 'biz-doc', packageCode: 'VOL-1', title: '商务响应分册', volumeType: 'commercial' },
+      { deliverableId: 'tech-doc', packageCode: 'VOL-2', title: '技术方案分册', volumeType: 'technical' },
+      { deliverableId: 'svc-doc', packageCode: 'VOL-3', title: '项目实施与服务分册', volumeType: 'technical' },
+    ],
+  );
+  assert.deepEqual(assigned.get('tech-doc')?.map((item) => item.id), ['format']);
+  assert.equal(assigned.get('biz-doc')?.length, 1);
+  assert.equal(assigned.get('svc-doc')?.length, 1);
+  assert.equal(unmatched.length, 0);
+});
+
 test('a segment is unmatched when two volumes could claim it', () => {
   const { assigned, unmatched } = assignSegmentsToDeliverables(
     [{ id: 'seg-tech', volumeTitle: '技术' }],

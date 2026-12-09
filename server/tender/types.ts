@@ -55,6 +55,8 @@ export type ParseStatus =
   | 'planning_bid_structure'
   | 'awaiting_outline_review'
   | 'outline_confirmed'
+  | 'awaiting_template_review'
+  | 'templates_ready'
   | 'outline_failed'
   | 'generating_sections'
   | 'sections_drafted'
@@ -88,6 +90,8 @@ export interface DisqualificationRule extends SourceAnchor {
   severity: 'blocking' | 'high' | 'medium';
   matchStatus: MatchStatus;
   ragflowRefs: RagflowRef[];
+  /** 是否纳入核对（默认 true；人工取消勾选时设为 false）。 */
+  enabled?: boolean;
 }
 
 export interface ScoringItem extends SourceAnchor {
@@ -98,6 +102,8 @@ export interface ScoringItem extends SourceAnchor {
   criteria: string;
   matchStatus: MatchStatus;
   ragflowRefs: RagflowRef[];
+  /** 是否纳入核对（默认 true；人工取消勾选时设为 false）。 */
+  enabled?: boolean;
 }
 
 export interface ScoringMatrix {
@@ -125,6 +131,8 @@ export interface RequiredTable {
   columns: string[];
   rowSourceStrategy: RowSourceStrategy;
   confirmed?: boolean;
+  /** 是否纳入核对（默认 true；人工取消勾选时设为 false）。 */
+  enabled?: boolean;
 }
 
 export interface FormatSpec {
@@ -160,6 +168,8 @@ export interface RequirementItem extends SourceAnchor {
   category: 'technical' | 'commercial' | 'service' | 'personnel';
   matchStatus: MatchStatus;
   ragflowRefs: RagflowRef[];
+  /** 是否纳入核对（默认 true；人工取消勾选时设为 false）。 */
+  enabled?: boolean;
 }
 
 export const EMPTY_FORMAT_SPEC: FormatSpec = {
@@ -258,6 +268,86 @@ export interface TenderSpecJson {
   deliverables?: BidDeliverable[];
   /** 有分册因未绑定模板被跳过时，项目不标完成，并记下已导出与跳过的名单。 */
   exportHold?: ExportHold;
+  /** 步骤四后半尚未归属的格式切片。已忽略的也留在这里，避免重跑时丢失人工结论。 */
+  pendingSegments?: FormatSegment[];
+  /** 操作人直接上传的应答模板文件（不自动生成模板）。 */
+  uploadedTemplates?: UploadedTemplateRecord[];
+  /** 最近一次基于实时文档的三维校验报告（文字、评分点、表格项）。 */
+  lastValidation?: DocxValidationReport;
+}
+
+export interface UploadedTemplateRecord {
+  templateId: string;
+  name: string;
+  filename: string;
+  objectKey: string;
+  size: number;
+  uploadedAt: string;
+  updatedAt: string;
+}
+
+export type ValidationStatus = 'pass' | 'warning' | 'error';
+
+export interface TextValidationItem {
+  id: string;
+  kind: 'placeholder' | 'project_meta' | 'consistency' | 'disqualification' | 'requirement';
+  title: string;
+  status: ValidationStatus;
+  detail: string;
+  locateHint?: string;
+  sourceQuote?: string;
+}
+
+export interface ScoringValidationItem {
+  itemId: string;
+  item: string;
+  dimension: ScoringItem['dimension'];
+  maxScore: number | null;
+  criteria: string;
+  status: ValidationStatus;
+  inScoringTable: boolean;
+  scoringTablePageOk: boolean;
+  matchedSnippet?: string;
+  detail: string;
+  locateHint?: string;
+}
+
+export interface TableValidationItem {
+  id: string;
+  tableTitle: string;
+  tableType: RequiredTableType | 'detected';
+  isMandatory: boolean;
+  found: boolean;
+  status: ValidationStatus;
+  matchedTableTitle?: string;
+  rowCount: number;
+  columnCount: number;
+  missingColumns: string[];
+  emptyCellCount: number;
+  placeholderCount: number;
+  detail: string;
+  locateHint?: string;
+}
+
+export interface DocxValidationReport {
+  checkedAt: string;
+  filename: string;
+  usedAi: boolean;
+  summary: {
+    passed: boolean;
+    errorCount: number;
+    warningCount: number;
+    passCount: number;
+    paragraphCount: number;
+    tableCount: number;
+    scoringCovered: number;
+    scoringTotal: number;
+    requiredTableMatched: number;
+    requiredTableTotal: number;
+  };
+  textChecks: TextValidationItem[];
+  scoringChecks: ScoringValidationItem[];
+  tableChecks: TableValidationItem[];
 }
 
 export type AttachmentStatus = 'ready' | 'missing' | 'needs_check' | 'failed';
@@ -354,6 +444,11 @@ export interface FormatSegment {
   volumeCode?: string;
   volumeTitle?: string;
   suggestedVolumeType?: string;
+  /** 人工指定的分册。自动归属不写这个字段。 */
+  deliverableId?: string;
+  objectKey?: string;
+  humanVerified?: boolean;
+  ignored?: boolean;
 }
 
 export interface TemplateFailureRecord {
@@ -420,6 +515,22 @@ export interface BidDeliverable {
   previousDocxObjectKey?: string | null;
   leafSectionIds?: string[];
   attachmentBindings?: string[];
+  contentSlots?: ContentSlotState[];
+}
+
+export interface ContentCandidate {
+  candidateId: string;
+  markdown: string;
+}
+
+export interface ContentSlotState {
+  slotKey: string;
+  sectionId: string;
+  title: string;
+  status: 'empty' | 'choosing' | 'selected';
+  candidates: ContentCandidate[];
+  selectedCandidateId?: string;
+  selectedMarkdown?: string;
 }
 
 export interface ExportBatch {

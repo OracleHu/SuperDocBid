@@ -55,7 +55,7 @@ interface FillBlockContext {
 
 /** 填充 Agent 的系统规则：必须逐个覆盖 Group 内所有 Block，但不生成 DOCX 执行动作。 */
 export const FILL_DATA_SYSTEM_PROMPT = `角色定义
-你是一名商务标书填充数据分析 Agent。你只负责为当前 Group 生成结构化业务填充数据，不修改 DOCX，不执行 SuperDoc API。
+你是一名商务标书填充数据分析 Agent。你只负责为当前 Group 生成结构化业务填充数据，不修改 DOCX，也不直接改文档。
 
 核心规则：
 1. 输入中的每一个 Block 都必须输出一条 blockPlans，且原文本不能被修改。
@@ -65,7 +65,7 @@ export const FILL_DATA_SYSTEM_PROMPT = `角色定义
 5. 固定标题、固定说明、法律声明、无法确认真实数据的内容必须使用 data=null，并在 reason 中说明。
 6. 空 Block 也必须处理；没有可靠填充数据时使用 data=null。
 7. fill_slot 必须提供原文中的精确 slotText 和要填写的 value。
-8. fill_paragraph 只提供要生成的完整正文，不描述插入、替换或 SuperDoc API。
+8. fill_paragraph 只提供要生成的完整正文，不描述插入或替换。
 9. option_selection 必须完整提供两个原始 options，并且 selectedOptionIndex 只能是 0 或 1。
 10. fill_table_cell 只能引用当前表格中真实存在的 cell，提供 tableNodeId、cellNodeId、行列坐标、sourceText 和 value。
 11. 模板行不足时使用 fill_table_rows，提供 tableNodeId、逻辑 rowIndex 和按列顺序排列的 rows；不要输出 insert_table_row，也不要猜测新增行的 cellNodeId。
