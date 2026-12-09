@@ -1070,7 +1070,8 @@ export class ProjectStore {
       `UPDATE ${this.table()}
        SET run_progress_json = $2::jsonb,
            updated_at = now()
-       WHERE id = $1`,
+       WHERE id = $1
+         AND parse_status != 'aborted_by_user'`,
       [tenderId, JSON.stringify(progress)],
     );
   }
@@ -1089,7 +1090,9 @@ export class ProjectStore {
            error_message = $9,
            run_progress_json = NULL,
            updated_at = now()
-       WHERE id = $1`,
+       WHERE id = $1
+         AND parse_status != 'aborted_by_user'
+         AND (workflow_run_id IS NULL OR workflow_run_id = $7)`,
       [
         update.tenderId,
         update.parsedObjectKey,
@@ -1880,6 +1883,23 @@ export class ProjectStore {
          AND parse_status IN ('uploading', 'parsing')`,
       [tenderId, workflowRunId, errorCode, errorMessage],
     );
+  }
+
+  /** 操作人手动停止正在进行的招标书解析/提取；清空 workflow_run_id 防止后台旧任务继续回写。 */
+  async cancelActiveRun(tenderId: string, message: string): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table()}
+       SET parse_status = 'aborted_by_user',
+           workflow_run_id = NULL,
+           error_code = 'USER_ABORTED',
+           error_message = $2,
+           run_progress_json = NULL,
+           updated_at = now()
+       WHERE id = $1
+         AND parse_status IN ('uploading', 'parsing', 'parsed', 'extracting_requirements')`,
+      [tenderId, message],
+    );
+    return (result.rowCount ?? 0) > 0;
   }
 
   async get(tenderId: string): Promise<ProjectRow | undefined> {

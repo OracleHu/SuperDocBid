@@ -352,11 +352,25 @@ export interface KnowledgeHit {
   score: number;
   quote: string;
   imageId?: string;
+  documentId?: string;
+  documentName?: string;
+}
+
+export interface KnowledgeDocument {
+  id: string;
+  name: string;
+  datasetId: string;
+  datasetName: string;
+  type: string;
+  size: number;
+  chunkCount: number;
+  run?: string;
 }
 
 export interface KnowledgeSearchResult {
   configured: boolean;
   datasets: KnowledgeDataset[];
+  documents?: KnowledgeDocument[];
   hits: KnowledgeHit[];
   message?: string;
 }
@@ -433,27 +447,6 @@ function readXhrError(xhr: XMLHttpRequest): string {
     // 非 JSON 响应时使用 HTTP 状态。
   }
   return `请求失败（HTTP ${xhr.status}）`;
-}
-
-export async function getLatestTender(): Promise<{
-  tenderId: string;
-  filename: string;
-  status: string;
-  updatedAt: string;
-} | null> {
-  const response = await fetch('/api/tenders/latest');
-  if (response.status === 404) {
-    return null;
-  }
-  if (!response.ok) {
-    throw new Error(await readError(response));
-  }
-  return (await response.json()) as {
-    tenderId: string;
-    filename: string;
-    status: string;
-    updatedAt: string;
-  };
 }
 
 export async function getTenderParseStatus(tenderId: string): Promise<TenderParseStatus> {
@@ -812,6 +805,18 @@ export async function startTenderParse(
   };
 }
 
+export async function cancelTenderRun(
+  tenderId: string,
+): Promise<{ tenderId: string; status: 'aborted_by_user'; message: string }> {
+  const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/cancel`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  return (await response.json()) as { tenderId: string; status: 'aborted_by_user'; message: string };
+}
+
 export async function uploadBidTemplate(
   tenderId: string,
   file: File,
@@ -912,12 +917,18 @@ export function knowledgeImageUrl(imageId: string): string {
   return `/api/tenders/knowledge/image/${encodeURIComponent(imageId)}`;
 }
 
+export function knowledgeDocumentUrl(datasetId: string, documentId: string, name?: string): string {
+  const base = `/api/tenders/knowledge/datasets/${encodeURIComponent(datasetId)}/documents/${encodeURIComponent(documentId)}`;
+  return name ? `${base}?name=${encodeURIComponent(name)}` : base;
+}
+
 export async function generateAssist(options: {
   tenderId?: string;
   instruction: string;
   selectedText?: string;
   clauseText?: string;
   useKnowledge?: boolean;
+  signal?: AbortSignal;
 }): Promise<AssistDraftResult> {
   const url = options.tenderId
     ? `/api/tenders/${encodeURIComponent(options.tenderId)}/assist/draft`
@@ -925,6 +936,7 @@ export async function generateAssist(options: {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: options.signal,
     body: JSON.stringify({
       instruction: options.instruction,
       selectedText: options.selectedText,
@@ -1008,7 +1020,7 @@ export async function validateBidDocx(
   tenderId: string,
   fileBlob: Blob | null,
   filename: string,
-  options: { useAi?: boolean; templateId?: string } = {},
+  options: { useAi?: boolean; templateId?: string; signal?: AbortSignal } = {},
 ): Promise<DocxValidationReport> {
   const form = new FormData();
   if (fileBlob) {
@@ -1025,6 +1037,7 @@ export async function validateBidDocx(
   }
   const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/validate`, {
     method: 'POST',
+    signal: options.signal,
     body: form,
   });
   if (!response.ok) {

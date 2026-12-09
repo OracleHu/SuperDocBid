@@ -7,24 +7,29 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { Agent } from '@mastra/core/agent';
 import { sanitizeModelText } from '../../shared/model-messages';
 import type { TenderEnv } from './env';
-import type { DiscoveredDataset, RagflowClient, RagflowHit } from './ragflow';
+import type { DiscoveredDataset, RagflowClient, RagflowDocumentItem, RagflowHit } from './ragflow';
 import type { TenderSpecJson } from './types';
 
 export interface KnowledgeSearchResult {
   configured: boolean;
   datasets: DiscoveredDataset[];
+  documents: RagflowDocumentItem[];
   hits: RagflowHit[];
   message?: string;
 }
 
 export async function searchKnowledgeBase(
   input: { query: string; datasetIds?: string[]; topK?: number },
-  deps: { env: TenderEnv; ragflow: Pick<RagflowClient, 'listDatasets' | 'retrieve'> },
+  deps: {
+    env: TenderEnv;
+    ragflow: Pick<RagflowClient, 'listDatasets' | 'retrieve'> & Partial<Pick<RagflowClient, 'search' | 'searchDocuments'>>;
+  },
 ): Promise<KnowledgeSearchResult> {
   if (!deps.env.ragflow.baseUrl || !deps.env.ragflow.apiKey) {
     return {
       configured: false,
       datasets: [],
+      documents: [],
       hits: [],
       message: '未配置 RAGFlow（请在 .env 设置 RAGFLOW_BASE_URL 与 RAGFLOW_API_KEY）。',
     };
@@ -32,21 +37,32 @@ export async function searchKnowledgeBase(
   const datasets = await deps.ragflow.listDatasets();
   const query = input.query.trim();
   if (query === '') {
-    return { configured: true, datasets, hits: [] };
+    return { configured: true, datasets, documents: [], hits: [] };
   }
   const targetIds = input.datasetIds && input.datasetIds.length > 0
     ? input.datasetIds
     : datasets.map((item) => item.id);
   if (targetIds.length === 0) {
-    return { configured: true, datasets, hits: [], message: '知识库中暂无可用数据集。' };
+    return { configured: true, datasets, documents: [], hits: [], message: '知识库中暂无可用数据集。' };
   }
-  const rawHits = await deps.ragflow.retrieve(query, targetIds, input.topK ?? 8);
+  const [rawHits, rawDocs] = await Promise.all([
+    deps.ragflow.search
+      ? deps.ragflow.search(query, targetIds, input.topK ?? 10)
+      : deps.ragflow.retrieve(query, targetIds, input.topK ?? 10),
+    deps.ragflow.searchDocuments
+      ? deps.ragflow.searchDocuments(targetIds, query)
+      : Promise.resolve([]),
+  ]);
   const nameById = new Map(datasets.map((item) => [item.id, item.name]));
   const hits = rawHits.map((hit) => ({
     ...hit,
     datasetName: hit.datasetName || nameById.get(hit.datasetId) || hit.datasetId,
   }));
-  return { configured: true, datasets, hits };
+  const documents = rawDocs.map((doc) => ({
+    ...doc,
+    datasetName: doc.datasetName || nameById.get(doc.datasetId) || doc.datasetId,
+  }));
+  return { configured: true, datasets, documents, hits };
 }
 
 export interface AssistDraftResult {
@@ -63,10 +79,11 @@ export async function generateAssistDraft(
     clauseText?: string;
     useKnowledge?: boolean;
     spec?: TenderSpecJson;
+    signal?: AbortSignal;
   },
   deps: {
     env: TenderEnv;
-    ragflow: Pick<RagflowClient, 'listDatasets' | 'retrieve'>;
+    ragflow: Pick<RagflowClient, 'listDatasets' | 'retrieve'> & Partial<Pick<RagflowClient, 'search' | 'searchDocuments'>>;
     complete?: (prompt: string) => Promise<string>;
   },
 ): Promise<AssistDraftResult> {
@@ -132,6 +149,9 @@ export async function generateAssistDraft(
   const text = deps.complete
     ? await deps.complete(prompt)
     : await (async () => {
+        if (input.signal?.aborted) {
+          throw new Error('已停止生成');
+        }
         const model = createOpenAICompatible({
           name: deps.env.summaryModel.provider,
           baseURL: deps.env.summaryModel.baseURL,
@@ -146,11 +166,30 @@ export async function generateAssistDraft(
         const providerOptions = deps.env.summaryModel.provider === 'vllm'
           ? { vllm: { chat_template_kwargs: { enable_thinking: false } } }
           : undefined;
-        const output = await Promise.race([
-          agent.generate(prompt, providerOptions ? { providerOptions } : {}),
-          new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('AI 起草超时')), 60_000)),
-        ]);
-        return typeof output.text === 'string' ? output.text : '';
+        const generateOptions: Record<string, unknown> = {
+          ...(providerOptions ? { providerOptions } : {}),
+          ...(input.signal ? { abortSignal: input.signal } : {}),
+        };
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const races: Array<Promise<unknown>> = [
+          agent.generate(prompt, generateOptions),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('AI 起草超时')), 60_000);
+          }),
+        ];
+        if (input.signal) {
+          races.push(new Promise<never>((_resolve, reject) => {
+            input.signal!.addEventListener('abort', () => reject(new Error('已停止生成')), { once: true });
+          }));
+        }
+        try {
+          const output = (await Promise.race(races)) as { text?: unknown };
+          return typeof output.text === 'string' ? output.text : '';
+        } finally {
+          if (timer) {
+            clearTimeout(timer);
+          }
+        }
       })();
 
   const suggestion = sanitizeModelText(text).trim();

@@ -228,7 +228,7 @@ async function exportDocument(): Promise<void> {
           <span class="brand-mark" aria-hidden="true">标</span>
           <div class="brand-copy">
             <h1>标书工作台</h1>
-            <p>以人为主 · 模板上传 · 知识库辅助与三维校验</p>
+            <p>以人为主 · 应答书编辑 · 知识库辅助与三维校验</p>
           </div>
         </div>
 

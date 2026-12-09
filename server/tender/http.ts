@@ -393,7 +393,41 @@ export function createTenderRouter(): Router {
     }
   });
 
+  router.get('/knowledge/datasets/:datasetId/documents/:documentId', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const datasetId = String(request.params.datasetId ?? '').trim();
+      const documentId = String(request.params.documentId ?? '').trim();
+      const requestedName = typeof request.query.name === 'string' ? request.query.name.trim() : '';
+      if (!datasetId || !documentId) {
+        throw new TenderHttpError('缺少知识库或文档编号。', 400, 'DOCUMENT_ID_REQUIRED');
+      }
+      if (!runtime.env.ragflow.baseUrl || !runtime.env.ragflow.apiKey) {
+        throw new TenderHttpError('未配置 RAGFlow。', 400, 'RAGFLOW_NOT_CONFIGURED');
+      }
+      const downloaded = await runtime.ragflow.downloadDocument(datasetId, documentId);
+      const filename = requestedName || downloaded.filename || `${documentId}.pdf`;
+      const isPdf = filename.toLowerCase().endsWith('.pdf')
+        || downloaded.bytes.subarray(0, 4).toString('ascii') === '%PDF';
+      const contentType = isPdf ? 'application/pdf' : downloaded.contentType;
+      response.setHeader('Content-Type', contentType);
+      response.setHeader(
+        'Content-Disposition',
+        `${isPdf ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      );
+      response.send(downloaded.bytes);
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
   router.post('/assist/draft', async (request, response) => {
+    const controller = new AbortController();
+    request.on('close', () => {
+      if (!response.writableEnded) {
+        controller.abort();
+      }
+    });
     try {
       const runtime = getTenderRuntime();
       const instruction = typeof request.body?.instruction === 'string' ? request.body.instruction : '';
@@ -408,11 +442,18 @@ export function createTenderRouter(): Router {
           selectedText,
           clauseText,
           useKnowledge: request.body?.useKnowledge !== false,
+          signal: controller.signal,
         },
         { env: runtime.env, ragflow: runtime.ragflow },
       );
+      if (controller.signal.aborted || response.writableEnded) {
+        return;
+      }
       response.json(result);
     } catch (error) {
+      if (controller.signal.aborted || response.writableEnded) {
+        return;
+      }
       sendError(response, error);
     }
   });
@@ -478,6 +519,27 @@ export function createTenderRouter(): Router {
         workflowRunId,
         status: 'parsing',
         updatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      sendError(response, error);
+    }
+  });
+
+  /** 操作人手动停止正在进行的招标书解析/提取。 */
+  router.post('/:tenderId/cancel', async (request, response) => {
+    try {
+      const runtime = getTenderRuntime();
+      const tenderId = String(request.params.tenderId ?? '');
+      const project = await runtime.projects.get(tenderId);
+      if (!project) {
+        throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
+      }
+      const message = '已由操作人手动停止解析/提取。';
+      await runtime.projects.cancelActiveRun(tenderId, message);
+      response.json({
+        tenderId,
+        status: 'aborted_by_user',
+        message,
       });
     } catch (error) {
       sendError(response, error);
@@ -1537,6 +1599,12 @@ export function createTenderRouter(): Router {
   });
 
   router.post('/:tenderId/assist/draft', async (request, response) => {
+    const controller = new AbortController();
+    request.on('close', () => {
+      if (!response.writableEnded) {
+        controller.abort();
+      }
+    });
     try {
       const runtime = getTenderRuntime();
       const tenderId = String(request.params.tenderId ?? '');
@@ -1554,17 +1622,30 @@ export function createTenderRouter(): Router {
           clauseText,
           useKnowledge: request.body?.useKnowledge !== false,
           spec: project?.tenderSpecJson,
+          signal: controller.signal,
         },
         { env: runtime.env, ragflow: runtime.ragflow },
       );
+      if (controller.signal.aborted || response.writableEnded) {
+        return;
+      }
       response.json(result);
     } catch (error) {
+      if (controller.signal.aborted || response.writableEnded) {
+        return;
+      }
       sendError(response, error);
     }
   });
 
   /** 三维文档校验：对当前编辑器导出的实时 .docx 执行文字、评分点、表格项校验。 */
   router.post('/:tenderId/validate', upload.single('file'), async (request, response) => {
+    const controller = new AbortController();
+    request.on('close', () => {
+      if (!response.writableEnded) {
+        controller.abort();
+      }
+    });
     try {
       const runtime = getTenderRuntime();
       const tenderId = String(request.params.tenderId ?? '');
@@ -1596,10 +1677,17 @@ export function createTenderRouter(): Router {
         spec: project.tenderSpecJson,
         useAi,
         env: runtime.env,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted || response.writableEnded) {
+        return;
+      }
       await runtime.projects.saveLastValidation(tenderId, report).catch(() => undefined);
       response.json(report);
     } catch (error) {
+      if (controller.signal.aborted || response.writableEnded) {
+        return;
+      }
       sendError(response, error);
     }
   });

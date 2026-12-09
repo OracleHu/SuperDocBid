@@ -1253,12 +1253,26 @@ const AiScoringReviewSchema = z.object({
     .default([]),
 });
 
+function abortPromise(signal?: AbortSignal): Promise<never> {
+  return new Promise<never>((_resolve, reject) => {
+    if (!signal) {
+      return;
+    }
+    if (signal.aborted) {
+      reject(new Error('已停止操作'));
+      return;
+    }
+    signal.addEventListener('abort', () => reject(new Error('已停止操作')), { once: true });
+  });
+}
+
 async function refineScoringWithAi(
   doc: ParsedDocxStructure,
   scoringChecks: ScoringValidationItem[],
   env: TenderEnv,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  if (env.summaryModel.provider === 'none') {
+  if (env.summaryModel.provider === 'none' || signal?.aborted) {
     return false;
   }
   const targets = scoringChecks.filter((item) => item.status !== 'pass').slice(0, 20);
@@ -1276,6 +1290,7 @@ async function refineScoringWithAi(
     `应答书正文节选：\n${excerpt}`,
   ].join('\n\n');
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const model = createOpenAICompatible({
       name: env.summaryModel.provider,
@@ -1292,10 +1307,23 @@ async function refineScoringWithAi(
       ? { vllm: { chat_template_kwargs: { enable_thinking: false } } }
       : undefined;
     const finalPrompt = env.summaryModel.provider === 'vllm' ? `${prompt}\n/no_think` : prompt;
-    const output = await Promise.race([
-      agent.generate(finalPrompt, providerOptions ? { providerOptions } : {}),
-      new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('AI 校验超时')), 45_000)),
-    ]);
+    const generateOptions: Record<string, unknown> = {
+      ...(providerOptions ? { providerOptions } : {}),
+      ...(signal ? { abortSignal: signal } : {}),
+    };
+    const races: Array<Promise<unknown>> = [
+      agent.generate(finalPrompt, generateOptions),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('AI 校验超时')), 45_000);
+      }),
+    ];
+    if (signal) {
+      races.push(abortPromise(signal));
+    }
+    const output = (await Promise.race(races)) as { text?: unknown };
+    if (signal?.aborted) {
+      return false;
+    }
     const raw = typeof output.text === 'string' ? output.text : '';
     const parsed = AiScoringReviewSchema.parse(parseModelJson(sanitizeModelText(raw)));
     const byId = new Map(parsed.items.map((item) => [item.itemId, item]));
@@ -1309,6 +1337,10 @@ async function refineScoringWithAi(
     return true;
   } catch {
     return false;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -1318,6 +1350,7 @@ export async function validateResponseDocx(input: {
   spec: TenderSpecJson;
   useAi?: boolean;
   env?: TenderEnv;
+  signal?: AbortSignal;
 }): Promise<DocxValidationReport> {
   const doc = await parseDocxStructure(input.docxBytes);
   const textChecks = runTextChecks(doc, input.spec);
@@ -1325,8 +1358,8 @@ export async function validateResponseDocx(input: {
   const tableResult = runTableChecks(doc, input.spec);
 
   let usedAi = false;
-  if (input.useAi === true && input.env) {
-    usedAi = await refineScoringWithAi(doc, scoringChecks, input.env);
+  if (input.useAi === true && input.env && !input.signal?.aborted) {
+    usedAi = await refineScoringWithAi(doc, scoringChecks, input.env, input.signal);
   }
 
   const allStatuses: ValidationStatus[] = [

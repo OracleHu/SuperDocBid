@@ -10,12 +10,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { SuperDocInstance } from '@superdoc/vue';
 import {
+  cancelTenderRun,
   deleteBidTemplate,
   fetchBidTemplateDocx,
   fetchOriginalDocx,
   generateAssist,
-  getLatestTender,
   getTenderParseStatus,
+  knowledgeDocumentUrl,
   knowledgeImageUrl,
   saveBidTemplateDocx,
   searchKnowledge,
@@ -28,6 +29,7 @@ import {
   type AssistDraftResult,
   type DocxValidationReport,
   type KnowledgeDataset,
+  type KnowledgeDocument,
   type KnowledgeHit,
   type TenderParseStatus,
   type TenderRunProgress,
@@ -60,6 +62,9 @@ const emit = defineEmits<{
   'close-document': [id: string];
 }>();
 
+/** 只存在当前浏览器里。别的浏览器、别的电脑不会读到这份编号。 */
+const BROWSER_TENDER_KEY = 'bid.browserTender';
+
 type WorkbenchTab = 'tender' | 'templates' | 'assist' | 'validate';
 type ValidationSubTab = 'text' | 'scoring' | 'tables';
 type ClauseFilter = 'all' | 'rules' | 'scoring' | 'requirements' | 'tables';
@@ -91,6 +96,7 @@ const kbConfigured = ref(true);
 const kbMessage = ref<string | null>(null);
 const kbDatasets = ref<KnowledgeDataset[]>([]);
 const kbSelectedDatasetIds = ref<string[]>([]);
+const kbDocuments = ref<KnowledgeDocument[]>([]);
 const kbHits = ref<KnowledgeHit[]>([]);
 const kbImagesOnly = ref(false);
 const imageBusyId = ref<string | null>(null);
@@ -100,7 +106,6 @@ const visibleKbHits = computed(() => (
 ));
 
 // AI 局部起草状态
-const assistClause = ref('');
 const assistInstruction = ref('');
 const assistUseKnowledge = ref(true);
 const assistLoading = ref(false);
@@ -131,6 +136,12 @@ const specEditor = ref<SpecEditorState | null>(null);
 let pollToken = 0;
 let pollTimer: number | undefined;
 let toastTimer: number | undefined;
+let assistAbort: AbortController | null = null;
+let validateAbort: AbortController | null = null;
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError';
+}
 
 const summary = computed(() => latestStatus.value?.tenderSummary);
 const clauses = computed(() => latestStatus.value?.clauses);
@@ -160,6 +171,9 @@ const parseStatusLabel = computed(() => {
   }
   if (status === 'parse_failed' || status === 'extract_failed') {
     return '提取失败';
+  }
+  if (status === 'aborted_by_user') {
+    return '已手动停止';
   }
   return '基础信息与要求已就绪';
 });
@@ -233,7 +247,7 @@ async function pollStatus(currentTenderId: string, token: number): Promise<void>
     if (status.status === 'parse_failed' || status.status === 'extract_failed') {
       showError(status.errorMessage ?? '招标书解析或提取失败。');
     } else if (status.status === 'requirements_extracted') {
-      showToast('招标书基础信息与要求点提取完成，请上传应答模板开始编辑。');
+      showToast('招标书基础信息与要求点提取完成，请上传应答书开始编辑。');
     }
   } catch (error) {
     if (token !== pollToken) {
@@ -288,11 +302,31 @@ async function handleTenderFileChange(event: Event): Promise<void> {
     });
     activeTab.value = 'tender';
     showToast(`已上传招标书「${file.name}」，正在提取基础信息与要求点…`);
+    rememberBrowserTender(uploaded.tenderId, file.name);
     watchTender(uploaded.tenderId);
   } catch (error) {
     showError(toErrorMessage(error));
   } finally {
     uploadingTender.value = false;
+  }
+}
+
+async function stopTenderParsing(): Promise<void> {
+  const current = tenderId.value;
+  stopPolling();
+  parsingTender.value = false;
+  liveProgress.value = null;
+  if (!current) {
+    return;
+  }
+  try {
+    await cancelTenderRun(current);
+    if (latestStatus.value) {
+      latestStatus.value = { ...latestStatus.value, status: 'aborted_by_user' };
+    }
+    showToast('已停止招标书解析/提取，可随时点击「重新提取」继续。');
+  } catch (error) {
+    showError(`停止失败：${toErrorMessage(error)}`);
   }
 }
 
@@ -341,18 +375,53 @@ function toggleQuote(key: string): void {
   };
 }
 
-async function locateInTenderSource(quote?: string): Promise<void> {
-  const keyword = (quote ?? '').trim().slice(0, 28);
-  if (!keyword) {
+async function waitForEditorReady(targetDocId: string, timeoutMs = 10_000): Promise<SuperDocInstance | null> {
+  if (props.activeDocumentId === targetDocId && props.editor) {
+    return props.editor;
+  }
+  return new Promise<SuperDocInstance | null>((resolve) => {
+    let settled = false;
+    let stop: (() => void) | undefined;
+    const finish = (editor: SuperDocInstance | null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timer);
+      stop?.();
+      resolve(editor);
+    };
+    const timer = window.setTimeout(() => finish(props.editor), timeoutMs);
+    stop = watch(
+      () => [props.activeDocumentId, props.editor] as const,
+      ([docId, editor]) => {
+        if (docId === targetDocId && editor) {
+          window.setTimeout(() => finish(editor), 150);
+        }
+      },
+      { immediate: true },
+    );
+  });
+}
+
+async function locateInTenderSource(
+  hints: Array<string | undefined | null>,
+  options: { preferTable?: boolean } = {},
+): Promise<void> {
+  const cleanHints = hints.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+  if (cleanHints.length === 0) {
     return;
   }
   if (props.activeDocumentId !== 'tender-source') {
+    showToast('正在打开招标书原件并定位…');
     await openTenderSource();
-    await new Promise((resolve) => window.setTimeout(resolve, 600));
   }
-  const ok = await locateTextInEditor(props.editor, keyword);
-  if (!ok) {
-    showToast(`已打开招标书原件，可按 Ctrl+F 搜索「${keyword}」。`);
+  const readyEditor = await waitForEditorReady('tender-source');
+  const matched = await locateTextInEditor(readyEditor, cleanHints, options);
+  if (matched) {
+    showToast(`已定位到原文：「${matched}」`);
+  } else {
+    showToast(`已打开招标书原件，但未自动命中，可按 Ctrl+F 搜索「${cleanHints[0]!.slice(0, 16)}」。`);
   }
 }
 
@@ -577,7 +646,7 @@ async function handleTemplateFileChange(event: Event): Promise<void> {
     return;
   }
   if (!file.name.toLowerCase().endsWith('.docx')) {
-    showError('应答模板请选择 .docx 文件。');
+    showError('应答书请选择 .docx 文件。');
     return;
   }
   errorMessage.value = null;
@@ -593,7 +662,7 @@ async function handleTemplateFileChange(event: Event): Promise<void> {
       activate: true,
     });
     activeTab.value = 'templates';
-    showToast(`已在编辑器打开模板「${file.name}」。上传招标书后可关联校验。`);
+    showToast(`已在编辑器打开应答书「${file.name}」。上传招标书后可关联校验。`);
     return;
   }
 
@@ -611,7 +680,7 @@ async function handleTemplateFileChange(event: Event): Promise<void> {
       activate: true,
     });
     activeTab.value = 'templates';
-    showToast(`已上传并打开模板「${saved.template.name}」，可直接在左侧编辑。`);
+    showToast(`已上传并打开应答书「${saved.template.name}」，可直接在左侧编辑。`);
   } catch (error) {
     showError(toErrorMessage(error));
   } finally {
@@ -706,8 +775,10 @@ async function runKnowledgeSearch(overrideQuery?: string): Promise<void> {
     });
     kbConfigured.value = result.configured;
     kbDatasets.value = result.datasets;
+    kbDocuments.value = result.documents ?? [];
     kbHits.value = result.hits;
-    kbMessage.value = result.message ?? (q !== '' && result.hits.length === 0 ? '未检索到相关记录，可尝试更换关键词。' : null);
+    const totalFound = kbDocuments.value.length + result.hits.length;
+    kbMessage.value = result.message ?? (q !== '' && totalFound === 0 ? '未检索到相关记录，可尝试更换关键词。' : null);
   } catch (error) {
     showError(`知识库查询失败：${toErrorMessage(error)}`);
   } finally {
@@ -720,19 +791,6 @@ function toggleDataset(id: string): void {
     kbSelectedDatasetIds.value = kbSelectedDatasetIds.value.filter((item) => item !== id);
   } else {
     kbSelectedDatasetIds.value = [...kbSelectedDatasetIds.value, id];
-  }
-}
-
-function jumpToKnowledgeSearch(text: string): void {
-  activeTab.value = 'assist';
-  void runKnowledgeSearch(text.slice(0, 80));
-}
-
-function jumpToAiAssist(clauseText: string): void {
-  activeTab.value = 'assist';
-  assistClause.value = clauseText;
-  if (!assistInstruction.value.trim()) {
-    assistInstruction.value = '请针对该要求起草一段可直接插入应答书的正式响应内容';
   }
 }
 
@@ -755,37 +813,56 @@ function handleDocumentSelectionChange(): void {
   }
 }
 
-async function runAssistDraft(mode: 'selection' | 'clause' = 'selection'): Promise<void> {
+async function runAssistDraft(): Promise<void> {
   if (assistLoading.value) {
     return;
   }
   await syncCapturedSelection();
   const selectedText = capturedSelection.value?.text ?? '';
-  const clauseText = assistClause.value.trim();
   const instruction = assistInstruction.value.trim()
-    || (mode === 'clause' && clauseText
-      ? '请按当前招标要求起草一段可直接插入应答书的正式响应内容'
-      : selectedText
-        ? '请结合招标要求与企业知识库，对左侧选中的内容进行专业补充或改写'
-        : '请起草一段可直接插入当前位置的标书应答建议');
+    || (selectedText
+      ? '请结合招标要求与企业知识库，对左侧选中的内容进行专业补充或改写'
+      : '请起草一段可直接插入当前位置的标书应答建议');
 
+  assistAbort?.abort();
+  const controller = new AbortController();
+  assistAbort = controller;
   assistLoading.value = true;
   errorMessage.value = null;
   try {
     const result = await generateAssist({
       tenderId: tenderId.value ?? undefined,
       instruction,
-      clauseText: clauseText || undefined,
       selectedText: selectedText || undefined,
       useKnowledge: assistUseKnowledge.value,
+      signal: controller.signal,
     });
+    if (controller.signal.aborted) {
+      return;
+    }
     assistResult.value = result;
     assistDraftText.value = result.suggestion;
   } catch (error) {
+    if (controller.signal.aborted || isAbortError(error)) {
+      return;
+    }
     showError(`AI 辅助起草失败：${toErrorMessage(error)}`);
   } finally {
-    assistLoading.value = false;
+    if (assistAbort === controller) {
+      assistAbort = null;
+      assistLoading.value = false;
+    }
   }
+}
+
+function stopAssistDraft(): void {
+  if (!assistAbort) {
+    return;
+  }
+  assistAbort.abort();
+  assistAbort = null;
+  assistLoading.value = false;
+  showToast('已停止 AI 建议生成。');
 }
 
 function dismissAssistResult(): void {
@@ -898,6 +975,9 @@ async function runDocumentValidation(): Promise<void> {
   if (validating.value) {
     return;
   }
+  validateAbort?.abort();
+  const controller = new AbortController();
+  validateAbort = controller;
   validating.value = true;
   errorMessage.value = null;
   try {
@@ -906,13 +986,20 @@ async function runDocumentValidation(): Promise<void> {
     if (props.editor && !props.activeDocumentViewOnly) {
       liveBlob = await exportLiveDocx(props.editor);
     } else if (templates.value.length === 0) {
-      showError('当前打开的是只读招标书，且尚未上传应答模板。请先上传模板或在编辑器中切换到应答文档。');
+      showError('当前打开的是只读招标书，且尚未上传应答书。请先上传应答书或在编辑器中切换到应答文档。');
+      return;
+    }
+    if (controller.signal.aborted) {
       return;
     }
     const report = await validateBidDocx(current, liveBlob, filename, {
       useAi: validateUseAi.value,
       templateId: activeTemplateId.value ?? templates.value[0]?.templateId,
+      signal: controller.signal,
     });
+    if (controller.signal.aborted) {
+      return;
+    }
     validationReport.value = report;
     activeTab.value = 'validate';
     if (report.summary.errorCount > 0) {
@@ -923,18 +1010,36 @@ async function runDocumentValidation(): Promise<void> {
       showToast('校验全部通过！');
     }
   } catch (error) {
+    if (controller.signal.aborted || isAbortError(error)) {
+      return;
+    }
     showError(`校验失败：${toErrorMessage(error)}`);
   } finally {
-    validating.value = false;
+    if (validateAbort === controller) {
+      validateAbort = null;
+      validating.value = false;
+    }
   }
+}
+
+function stopDocumentValidation(): void {
+  if (!validateAbort) {
+    return;
+  }
+  validateAbort.abort();
+  validateAbort = null;
+  validating.value = false;
+  showToast('已停止文档校验。');
 }
 
 async function locateFinding(hint?: string): Promise<void> {
   if (!hint || !props.editor) {
     return;
   }
-  const ok = await locateTextInEditor(props.editor, hint);
-  if (!ok) {
+  const matched = await locateTextInEditor(props.editor, hint);
+  if (matched) {
+    showToast(`已定位到：「${matched}」`);
+  } else {
     showToast(`未能自动定位，可在编辑器内按 Ctrl+F 搜索「${hint}」。`);
   }
 }
@@ -972,22 +1077,45 @@ function dimensionLabel(dim?: string): string {
   return '其他';
 }
 
-async function resumeLatestTender(): Promise<void> {
+function rememberBrowserTender(nextTenderId: string, filename: string): void {
+  localStorage.setItem(BROWSER_TENDER_KEY, JSON.stringify({ tenderId: nextTenderId, filename }));
+}
+
+function readBrowserTender(): { tenderId: string; filename: string } | null {
+  try {
+    const raw = localStorage.getItem(BROWSER_TENDER_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as { tenderId?: unknown; filename?: unknown };
+    if (typeof parsed.tenderId !== 'string' || parsed.tenderId.trim() === '') {
+      return null;
+    }
+    return {
+      tenderId: parsed.tenderId,
+      filename: typeof parsed.filename === 'string' ? parsed.filename : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function forgetBrowserTender(): void {
+  localStorage.removeItem(BROWSER_TENDER_KEY);
+}
+
+async function resumeBrowserTender(): Promise<void> {
   if (tenderId.value) {
     return;
   }
+  const saved = readBrowserTender();
+  if (!saved) {
+    return;
+  }
+  uploadedTenderName.value = saved.filename || null;
+  tenderId.value = saved.tenderId;
   try {
-    const latest = await getLatestTender();
-    if (!latest) {
-      return;
-    }
-    const age = Date.now() - new Date(latest.updatedAt).getTime();
-    if (!Number.isFinite(age) || age < 0 || age > 12 * 60 * 60 * 1000) {
-      return;
-    }
-    uploadedTenderName.value = latest.filename;
-    tenderId.value = latest.tenderId;
-    const status = await getTenderParseStatus(latest.tenderId);
+    const status = await getTenderParseStatus(saved.tenderId);
     latestStatus.value = status;
     if (status.lastValidation) {
       validationReport.value = status.lastValidation;
@@ -998,10 +1126,17 @@ async function resumeLatestTender(): Promise<void> {
       || status.status === 'parsed'
       || status.status === 'extracting_requirements'
     ) {
-      watchTender(latest.tenderId);
+      watchTender(saved.tenderId);
     }
-  } catch {
-    // 忽略初次加载时的网络/无项目错误
+  } catch (error) {
+    const message = toErrorMessage(error);
+    if (message.includes('不存在') || message.includes('404')) {
+      forgetBrowserTender();
+      tenderId.value = null;
+      uploadedTenderName.value = null;
+      latestStatus.value = null;
+      return;
+    }
   }
 }
 
@@ -1015,12 +1150,14 @@ watch(() => props.editorRevision, () => {
 
 onMounted(() => {
   document.addEventListener('selectionchange', handleDocumentSelectionChange);
-  void resumeLatestTender();
+  void resumeBrowserTender();
   void runKnowledgeSearch('');
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener('selectionchange', handleDocumentSelectionChange);
+  assistAbort?.abort();
+  validateAbort?.abort();
   stopPolling();
   window.clearTimeout(toastTimer);
 });
@@ -1034,7 +1171,7 @@ onBeforeUnmount(() => {
         <span class="status-dot is-ready" aria-hidden="true" />
         <div class="chat-pane-copy">
           <strong>标书辅助工作台</strong>
-          <span>人为主控 · 模板上传 · 检索与校验</span>
+          <span>人为主控 · 应答书编辑 · 检索与校验</span>
         </div>
       </div>
 
@@ -1053,7 +1190,7 @@ onBeforeUnmount(() => {
           :disabled="uploadingTemplate"
           @click="triggerTemplatePicker"
         >
-          {{ uploadingTemplate ? '上传中…' : '上传模板' }}
+          {{ uploadingTemplate ? '上传中…' : '上传应答书' }}
         </button>
         <input
           ref="tenderFileInput"
@@ -1084,8 +1221,15 @@ onBeforeUnmount(() => {
 
     <!-- 解析/提取进度 -->
     <div v-if="parsingTender && liveProgress" class="run-progress" aria-live="polite">
-      <div class="run-progress-step">招标书提取中 · 步骤 {{ liveProgress.step }}/2</div>
-      <div class="run-progress-action">{{ liveProgress.action }}</div>
+      <div class="run-progress-head">
+        <div>
+          <div class="run-progress-step">招标书提取中 · 步骤 {{ liveProgress.step }}/2</div>
+          <div class="run-progress-action">{{ liveProgress.action }}</div>
+        </div>
+        <button type="button" class="btn btn-danger-ghost btn-compact" @click="stopTenderParsing">
+          ■ 停止
+        </button>
+      </div>
       <div class="run-meter is-indeterminate" role="progressbar" aria-valuetext="进行中">
         <span class="run-meter-fill" />
       </div>
@@ -1113,7 +1257,7 @@ onBeforeUnmount(() => {
         :aria-selected="activeTab === 'templates'"
         @click="activeTab = 'templates'"
       >
-        模板编辑
+        应答书
         <span v-if="templates.length > 0" class="wb-tab-count">{{ templates.length }}</span>
       </button>
       <button
@@ -1297,7 +1441,7 @@ onBeforeUnmount(() => {
           <button type="button" :class="['wb-chip', { 'is-active': clauseFilter === 'tables' }]" @click="clauseFilter = 'tables'">表格 {{ clauses?.requiredTableDetails?.length ?? 0 }}</button>
         </div>
 
-        <p class="wb-subtext">勾选控制是否纳入最终校验，可随时修正、删除或补充，不阻塞左侧编辑。</p>
+        <p class="wb-subtext">右侧「参与定稿校验」开关控制该条目是否纳入最终校验，可随时修正、删除或补充，不阻塞左侧编辑。</p>
 
         <!-- 废标条款 -->
         <article v-if="clauseFilter === 'all' || clauseFilter === 'rules'" class="wb-card">
@@ -1312,18 +1456,9 @@ onBeforeUnmount(() => {
               :key="rule.id"
               :class="['wb-item', { 'is-muted': rule.enabled === false }]"
             >
-              <div class="wb-check-row">
-                <input
-                  type="checkbox"
-                  :checked="rule.enabled !== false"
-                  :disabled="savingSpec"
-                  title="勾选表示纳入校验"
-                  @change="toggleRuleEnabled(rule.id)"
-                />
-                <div class="wb-item-text">
-                  <span class="wb-pill is-error">废标</span>
-                  {{ rule.summary }}
-                </div>
+              <div class="wb-item-text">
+                <span class="wb-pill is-error">废标</span>
+                {{ rule.summary }}
               </div>
               <div v-if="rule.sectionTitle || rule.sourceQuote" class="wb-source-box">
                 <button type="button" class="wb-source-toggle" @click="toggleQuote(`rule:${rule.id}`)">
@@ -1331,10 +1466,10 @@ onBeforeUnmount(() => {
                   {{ expandedQuotes[`rule:${rule.id}`] ? '▾' : '▸' }}
                 </button>
                 <button
-                  v-if="rule.sourceQuote"
+                  v-if="rule.sourceQuote || rule.summary"
                   type="button"
                   class="wb-link"
-                  @click="locateInTenderSource(rule.sourceQuote)"
+                  @click="locateInTenderSource([rule.sourceQuote, rule.summary, rule.sectionTitle])"
                 >
                   定位原件
                 </button>
@@ -1343,10 +1478,17 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <div class="wb-item-actions">
-                <button type="button" class="wb-link" @click="jumpToKnowledgeSearch(rule.summary)">查知识库</button>
-                <button type="button" class="wb-link" @click="jumpToAiAssist(rule.summary)">AI 起草</button>
                 <button type="button" class="wb-link" @click="startEditRule(rule)">修正</button>
                 <button type="button" class="wb-link is-danger" :disabled="savingSpec" @click="deleteRule(rule.id)">删除</button>
+                <label class="wb-validate-toggle">
+                  <input
+                    type="checkbox"
+                    :checked="rule.enabled !== false"
+                    :disabled="savingSpec"
+                    @change="toggleRuleEnabled(rule.id)"
+                  />
+                  <span>参与定稿校验</span>
+                </label>
               </div>
             </li>
           </ul>
@@ -1365,20 +1507,11 @@ onBeforeUnmount(() => {
               :key="score.id"
               :class="['wb-item', { 'is-muted': score.enabled === false }]"
             >
-              <div class="wb-check-row">
-                <input
-                  type="checkbox"
-                  :checked="score.enabled !== false"
-                  :disabled="savingSpec"
-                  title="勾选表示纳入评分点校验"
-                  @change="toggleScoringEnabled(score.id)"
-                />
-                <div class="wb-item-text">
-                  <span class="wb-pill is-info">{{ dimensionLabel(score.dimension) }}</span>
-                  <span v-if="score.maxScore !== null" class="wb-pill is-warn">{{ score.maxScore }} 分</span>
-                  <strong>{{ score.summary }}</strong>
-                  <p v-if="score.criteria" class="wb-subtext">{{ score.criteria }}</p>
-                </div>
+              <div class="wb-item-text">
+                <span class="wb-pill is-info">{{ dimensionLabel(score.dimension) }}</span>
+                <span v-if="score.maxScore !== null" class="wb-pill is-warn">{{ score.maxScore }} 分</span>
+                <strong>{{ score.summary }}</strong>
+                <p v-if="score.criteria" class="wb-subtext">{{ score.criteria }}</p>
               </div>
               <div v-if="score.sectionTitle || score.sourceQuote" class="wb-source-box">
                 <button type="button" class="wb-source-toggle" @click="toggleQuote(`score:${score.id}`)">
@@ -1386,10 +1519,10 @@ onBeforeUnmount(() => {
                   {{ expandedQuotes[`score:${score.id}`] ? '▾' : '▸' }}
                 </button>
                 <button
-                  v-if="score.sourceQuote"
+                  v-if="score.sourceQuote || score.summary"
                   type="button"
                   class="wb-link"
-                  @click="locateInTenderSource(score.sourceQuote)"
+                  @click="locateInTenderSource([score.criteria, score.sourceQuote, score.summary, score.sectionTitle], { preferTable: true })"
                 >
                   定位原件
                 </button>
@@ -1398,10 +1531,17 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <div class="wb-item-actions">
-                <button type="button" class="wb-link" @click="jumpToKnowledgeSearch(`${score.summary} ${score.criteria ?? ''}`)">查知识库</button>
-                <button type="button" class="wb-link" @click="jumpToAiAssist(`${score.summary}（${score.maxScore ?? ''}分）：${score.criteria ?? ''}`)">AI 起草</button>
                 <button type="button" class="wb-link" @click="startEditScoring(score)">修正</button>
                 <button type="button" class="wb-link is-danger" :disabled="savingSpec" @click="deleteScoring(score.id)">删除</button>
+                <label class="wb-validate-toggle">
+                  <input
+                    type="checkbox"
+                    :checked="score.enabled !== false"
+                    :disabled="savingSpec"
+                    @change="toggleScoringEnabled(score.id)"
+                  />
+                  <span>参与定稿校验</span>
+                </label>
               </div>
             </li>
           </ul>
@@ -1420,26 +1560,17 @@ onBeforeUnmount(() => {
               :key="req.id"
               :class="['wb-item', { 'is-muted': req.enabled === false }]"
             >
-              <div class="wb-check-row">
-                <input
-                  type="checkbox"
-                  :checked="req.enabled !== false"
-                  :disabled="savingSpec"
-                  title="勾选表示纳入文字校验"
-                  @change="toggleRequirementEnabled(req.id)"
-                />
-                <div class="wb-item-text">{{ req.summary }}</div>
-              </div>
+              <div class="wb-item-text">{{ req.summary }}</div>
               <div v-if="req.sectionTitle || req.sourceQuote" class="wb-source-box">
                 <button type="button" class="wb-source-toggle" @click="toggleQuote(`req:${req.id}`)">
                   出处：{{ req.sectionTitle || '招标书原文' }}
                   {{ expandedQuotes[`req:${req.id}`] ? '▾' : '▸' }}
                 </button>
                 <button
-                  v-if="req.sourceQuote"
+                  v-if="req.sourceQuote || req.summary"
                   type="button"
                   class="wb-link"
-                  @click="locateInTenderSource(req.sourceQuote)"
+                  @click="locateInTenderSource([req.sourceQuote, req.summary, req.sectionTitle])"
                 >
                   定位原件
                 </button>
@@ -1448,10 +1579,17 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <div class="wb-item-actions">
-                <button type="button" class="wb-link" @click="jumpToKnowledgeSearch(req.summary)">查知识库</button>
-                <button type="button" class="wb-link" @click="jumpToAiAssist(req.summary)">AI 起草</button>
                 <button type="button" class="wb-link" @click="startEditRequirement(req)">修正</button>
                 <button type="button" class="wb-link is-danger" :disabled="savingSpec" @click="deleteRequirement(req.id)">删除</button>
+                <label class="wb-validate-toggle">
+                  <input
+                    type="checkbox"
+                    :checked="req.enabled !== false"
+                    :disabled="savingSpec"
+                    @change="toggleRequirementEnabled(req.id)"
+                  />
+                  <span>参与定稿校验</span>
+                </label>
               </div>
             </li>
           </ul>
@@ -1470,23 +1608,14 @@ onBeforeUnmount(() => {
               :key="table.tableId || table.tableTitle"
               :class="['wb-item', { 'is-muted': table.enabled === false }]"
             >
-              <div class="wb-check-row">
-                <input
-                  type="checkbox"
-                  :checked="table.enabled !== false"
-                  :disabled="savingSpec"
-                  title="勾选表示纳入表格项校验"
-                  @change="toggleTableEnabled(table.tableId)"
-                />
-                <div class="wb-item-text">
-                  <span :class="['wb-pill', table.isMandatory ? 'is-error' : 'is-neutral']">
-                    {{ table.isMandatory ? '必附' : '可选' }}
-                  </span>
-                  <strong>{{ table.tableTitle }}</strong>
-                  <p v-if="table.columns.length > 0" class="wb-subtext">
-                    列头：{{ table.columns.join(' / ') }}
-                  </p>
-                </div>
+              <div class="wb-item-text">
+                <span :class="['wb-pill', table.isMandatory ? 'is-error' : 'is-neutral']">
+                  {{ table.isMandatory ? '必附' : '可选' }}
+                </span>
+                <strong>{{ table.tableTitle }}</strong>
+                <p v-if="table.columns.length > 0" class="wb-subtext">
+                  列头：{{ table.columns.join(' / ') }}
+                </p>
               </div>
               <div v-if="table.sourceEvidence" class="wb-source-box">
                 <button type="button" class="wb-source-toggle" @click="toggleQuote(`tbl:${table.tableId}`)">
@@ -1495,7 +1624,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="wb-link"
-                  @click="locateInTenderSource(table.sourceEvidence)"
+                  @click="locateInTenderSource([table.sourceEvidence, table.tableTitle], { preferTable: true })"
                 >
                   定位原件
                 </button>
@@ -1506,6 +1635,15 @@ onBeforeUnmount(() => {
               <div class="wb-item-actions">
                 <button type="button" class="wb-link" @click="startEditTable(table)">修正</button>
                 <button type="button" class="wb-link is-danger" :disabled="savingSpec" @click="deleteTable(table.tableId)">删除</button>
+                <label class="wb-validate-toggle">
+                  <input
+                    type="checkbox"
+                    :checked="table.enabled !== false"
+                    :disabled="savingSpec"
+                    @change="toggleTableEnabled(table.tableId)"
+                  />
+                  <span>参与定稿校验</span>
+                </label>
               </div>
             </li>
           </ul>
@@ -1523,14 +1661,14 @@ onBeforeUnmount(() => {
       </template>
     </section>
 
-    <!-- Tab 2：模板上传与编辑 -->
+    <!-- Tab 2：应答书上传与编辑 -->
     <section v-else-if="activeTab === 'templates'" class="wb-body">
       <article class="wb-card">
         <header class="wb-card-head">
-          <strong>上传应答模板（不自动生成）</strong>
+          <strong>上传应答书（不自动生成）</strong>
         </header>
         <p class="wb-subtext">
-          所有应答书模板一律由操作人直接上传（可上传招标书自带格式，或公司自用标准模板），支持同时管理多份分册文档，在左侧 SuperDoc 编辑器手工编写、填表与排版。
+          所有应答书底稿（招标书格式文件或企业自用标准文档）一律由操作人直接上传，支持同时管理多份分册文档，在左侧 SuperDoc 编辑器手工编写、填表与排版。
         </p>
         <div class="wb-action-bar">
           <button
@@ -1539,7 +1677,7 @@ onBeforeUnmount(() => {
             :disabled="uploadingTemplate"
             @click="triggerTemplatePicker"
           >
-            {{ uploadingTemplate ? '上传中…' : '上传模板 (.docx)' }}
+            {{ uploadingTemplate ? '上传中…' : '上传应答书 (.docx)' }}
           </button>
           <button
             v-if="activeTemplateId && canEditActiveDoc"
@@ -1562,7 +1700,7 @@ onBeforeUnmount(() => {
       </article>
 
       <div v-if="templates.length === 0" class="wb-empty-card">
-        <p>当前项目还没有上传模板。点击上方「上传模板 (.docx)」即可加载到左侧编辑器。</p>
+        <p>当前项目还没有上传应答书。点击上方「上传应答书 (.docx)」即可加载到左侧编辑器。</p>
       </div>
 
       <article v-for="tpl in templates" :key="tpl.templateId" class="wb-card">
@@ -1636,9 +1774,34 @@ onBeforeUnmount(() => {
         </div>
 
         <p v-if="!kbConfigured || kbMessage" class="wb-subtext">{{ kbMessage }}</p>
-        <p v-else-if="kbImagesOnly && kbHits.length > 0 && visibleKbHits.length === 0" class="wb-subtext">
+        <p v-else-if="kbImagesOnly && kbHits.length > 0 && visibleKbHits.length === 0 && kbDocuments.length === 0" class="wb-subtext">
           当前检索结果不含图片，可取消勾选「仅看证照图片」或搜索“营业执照 / 资质证书”。
         </p>
+
+        <!-- 命中的原文件（PDF / 图片 / DOCX） -->
+        <div v-if="!kbImagesOnly && kbDocuments.length > 0" class="wb-doc-matches">
+          <div class="wb-ref-title">命中的原文件（{{ kbDocuments.length }}）</div>
+          <ul class="wb-list">
+            <li v-for="doc in kbDocuments" :key="`${doc.datasetId}:${doc.id}`" class="wb-item">
+              <div class="wb-item-meta">
+                <span class="wb-pill is-info">{{ doc.datasetName }}</span>
+                <span class="wb-pill is-warn">{{ (doc.type || '文件').toUpperCase() }}</span>
+                <span v-if="doc.size > 0" class="wb-subtext">{{ formatBytes(doc.size) }}</span>
+              </div>
+              <div class="wb-item-text"><strong>{{ doc.name }}</strong></div>
+              <div class="wb-item-actions">
+                <a
+                  :href="knowledgeDocumentUrl(doc.datasetId, doc.id, doc.name)"
+                  target="_blank"
+                  rel="noopener"
+                  class="wb-link"
+                >
+                  预览 / 下载原文件
+                </a>
+              </div>
+            </li>
+          </ul>
+        </div>
 
         <ul v-if="visibleKbHits.length > 0" class="wb-list">
           <li v-for="(hit, idx) in visibleKbHits" :key="hit.chunkId || idx" class="wb-item">
@@ -1647,6 +1810,18 @@ onBeforeUnmount(() => {
               <span v-if="hit.imageId" class="wb-pill is-warn">证照图片</span>
               <span class="wb-subtext">相关度 {{ Math.round(hit.score * 100) }}%</span>
             </div>
+            <p v-if="hit.documentName" class="wb-subtext">
+              来源文档：{{ hit.documentName }}
+              <a
+                v-if="hit.documentId"
+                :href="knowledgeDocumentUrl(hit.datasetId, hit.documentId, hit.documentName)"
+                target="_blank"
+                rel="noopener"
+                class="wb-link"
+              >
+                （打开原文件）
+              </a>
+            </p>
             <p v-if="hit.quote" class="wb-quote">{{ hit.quote }}</p>
             <div v-if="hit.imageId" class="wb-img-preview">
               <img :src="knowledgeImageUrl(hit.imageId)" alt="知识库证照图片" loading="lazy" />
@@ -1696,21 +1871,12 @@ onBeforeUnmount(() => {
         </p>
 
         <label class="wb-field">
-          <span>参考招标条款 / 评分点（可选）</span>
-          <textarea
-            v-model="assistClause"
-            rows="2"
-            class="wb-textarea"
-            placeholder="可从「招标信息」点 AI 起草自动带入，或手动粘贴要求原文"
-          />
-        </label>
-        <label class="wb-field">
-          <span>起草 / 改写指令（可选）</span>
+          <span>告诉 AI 要写什么 / 怎么改</span>
           <textarea
             v-model="assistInstruction"
-            rows="2"
+            rows="3"
             class="wb-textarea"
-            placeholder="例如：结合我司情况写一段售后服务承诺，或润色当前编辑器选中的段落"
+            placeholder="例如：按招标要求的 7×24 小时响应、3 年质保写一段售后服务承诺；或留空直接改写左侧选中段落"
           />
         </label>
         <label class="wb-checkbox">
@@ -1722,18 +1888,17 @@ onBeforeUnmount(() => {
             type="button"
             class="btn btn-primary"
             :disabled="assistLoading"
-            @click="runAssistDraft('selection')"
+            @click="runAssistDraft()"
           >
             {{ assistLoading ? '生成建议中…' : 'AI 建议草稿' }}
           </button>
           <button
-            v-if="assistClause.trim() !== ''"
+            v-if="assistLoading"
             type="button"
-            class="btn"
-            :disabled="assistLoading"
-            @click="runAssistDraft('clause')"
+            class="btn btn-danger-ghost"
+            @click="stopAssistDraft"
           >
-            按当前要求生成一段
+            ■ 停止
           </button>
         </div>
 
@@ -1803,8 +1968,19 @@ onBeforeUnmount(() => {
             :disabled="validating || !tenderId"
             @click="runDocumentValidation"
           >
-            {{ validating ? '校验中…' : '立即校验当前文档' }}
+            {{ validating ? (validateUseAi ? 'AI 复核校验中…' : '校验中…') : '立即校验当前文档' }}
           </button>
+          <button
+            v-if="validating"
+            type="button"
+            class="btn btn-danger-ghost"
+            @click="stopDocumentValidation"
+          >
+            ■ 停止
+          </button>
+        </div>
+        <div v-if="validating" class="run-meter is-indeterminate" role="progressbar" aria-valuetext="校验中">
+          <span class="run-meter-fill" />
         </div>
       </article>
 

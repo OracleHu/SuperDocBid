@@ -34,6 +34,19 @@ export interface RagflowHit {
   score: number;
   quote: string;
   imageId?: string;
+  documentId?: string;
+  documentName?: string;
+}
+
+export interface RagflowDocumentItem {
+  id: string;
+  name: string;
+  datasetId: string;
+  datasetName: string;
+  type: string;
+  size: number;
+  chunkCount: number;
+  run?: string;
 }
 
 export function inferDatasetDomains(name: string, description = ''): KnowledgeDomain[] {
@@ -195,6 +208,169 @@ export class RagflowClient {
         },
       ];
     });
+  }
+
+  /**
+   * 前台人工检索：不过滤 2~3 字人名/短词，放宽相似度阈值，并保留所属文档 ID 和文件名。
+   */
+  async search(
+    question: string,
+    datasetIds: string[],
+    topK = 10,
+    timeoutMs = this.options.timeoutMs,
+  ): Promise<RagflowHit[]> {
+    if (datasetIds.length === 0 || question.trim() === '') {
+      return [];
+    }
+    const limit = Math.max(1, Math.min(30, topK));
+    const response = await fetch(`${this.options.baseUrl}/api/v1/retrieval`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.options.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        question,
+        dataset_ids: datasetIds,
+        top_k: limit,
+        page: 1,
+        page_size: limit,
+        similarity_threshold: 0.1,
+        vector_similarity_weight: 0.3,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      throw new Error(`RAGFlow 检索失败（HTTP ${response.status}）`);
+    }
+    const payload = (await response.json()) as unknown;
+    const data = asRecord(asRecord(payload)?.data);
+    const chunks = data?.chunks;
+    if (!Array.isArray(chunks)) {
+      return [];
+    }
+    return chunks.flatMap((item) => {
+      const record = asRecord(item);
+      if (!record) {
+        return [];
+      }
+      const raw = typeof record.content === 'string'
+        ? record.content.replace(/\s+/g, ' ').trim()
+        : '';
+      const datasetId = typeof record.dataset_id === 'string' ? record.dataset_id : datasetIds[0] ?? '';
+      const imageId = typeof record.image_id === 'string'
+        ? record.image_id
+        : typeof record.img_id === 'string'
+          ? record.img_id
+          : undefined;
+      const documentId = typeof record.document_id === 'string'
+        ? record.document_id
+        : typeof record.doc_id === 'string'
+          ? record.doc_id
+          : undefined;
+      const documentName = typeof record.document_keyword === 'string'
+        ? record.document_keyword
+        : typeof record.docnm_kwd === 'string'
+          ? record.docnm_kwd
+          : typeof record.document_name === 'string'
+            ? record.document_name
+            : undefined;
+      if (datasetId === '' || (raw === '' && !imageId && !documentName)) {
+        return [];
+      }
+      const score = typeof record.similarity === 'number' ? record.similarity : 0;
+      return [
+        {
+          datasetId,
+          datasetName: '',
+          chunkId: typeof record.id === 'string' ? record.id : '',
+          score,
+          quote: raw.slice(0, 600),
+          imageId,
+          documentId,
+          documentName,
+        },
+      ];
+    });
+  }
+
+  /** 按文件名关键词直接检索知识库中的原文件（支持扫描版 PDF / 图片等）。 */
+  async searchDocuments(
+    datasetIds: string[],
+    keywords: string,
+    timeoutMs = this.options.timeoutMs,
+  ): Promise<RagflowDocumentItem[]> {
+    const query = keywords.trim();
+    if (datasetIds.length === 0 || query === '') {
+      return [];
+    }
+    const results: RagflowDocumentItem[] = [];
+    const seen = new Set<string>();
+
+    await Promise.all(
+      datasetIds.map(async (datasetId) => {
+        try {
+          const url = `${this.options.baseUrl}/api/v1/datasets/${encodeURIComponent(datasetId)}/documents?keywords=${encodeURIComponent(query)}&page=1&page_size=20`;
+          const response = await fetch(url, {
+            headers: { Authorization: `Bearer ${this.options.apiKey}` },
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (!response.ok) {
+            return;
+          }
+          const payload = (await response.json()) as unknown;
+          const data = asRecord(asRecord(payload)?.data);
+          const docs = Array.isArray(data?.docs) ? data.docs : Array.isArray(asRecord(payload)?.data) ? (asRecord(payload)?.data as unknown[]) : [];
+          for (const entry of docs) {
+            const record = asRecord(entry);
+            const id = typeof record?.id === 'string' ? record.id : '';
+            const name = typeof record?.name === 'string' ? record.name : '';
+            if (!id || !name || seen.has(`${datasetId}:${id}`)) {
+              continue;
+            }
+            seen.add(`${datasetId}:${id}`);
+            results.push({
+              id,
+              name,
+              datasetId,
+              datasetName: '',
+              type: typeof record?.type === 'string' ? record.type : '',
+              size: typeof record?.size === 'number' ? record.size : 0,
+              chunkCount: typeof record?.chunk_count === 'number' ? record.chunk_count : 0,
+              run: typeof record?.run === 'string' ? record.run : undefined,
+            });
+          }
+        } catch {
+          // 单个数据集文档查询失败不影响其他库和切片结果
+        }
+      }),
+    );
+
+    return results;
+  }
+
+  /** 下载 RAGFlow 知识库原文件（如 PDF / 图片 / DOCX）。 */
+  async downloadDocument(
+    datasetId: string,
+    documentId: string,
+    timeoutMs = 30_000,
+  ): Promise<{ bytes: Buffer; contentType: string; filename?: string }> {
+    const response = await fetch(
+      `${this.options.baseUrl}/api/v1/datasets/${encodeURIComponent(datasetId)}/documents/${encodeURIComponent(documentId)}`,
+      {
+        headers: { Authorization: `Bearer ${this.options.apiKey}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`RAGFlow 文档下载失败（HTTP ${response.status}）`);
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const contentType = response.headers.get('content-type') || 'application/octet-stream';
+    const disposition = response.headers.get('content-disposition') || '';
+    const match = /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(disposition);
+    const filename = match?.[1] ? decodeURIComponent(match[1]) : match?.[2];
+    return { bytes, contentType, filename };
   }
 
   async fetchImage(imageId: string, timeoutMs = this.options.timeoutMs): Promise<Buffer> {

@@ -15,6 +15,12 @@ interface ActiveEditorLike {
     create?: {
       image?: (input: unknown, options?: unknown) => Promise<unknown> | unknown;
     };
+    query?: {
+      match?: (input: unknown) => Promise<unknown> | unknown;
+    };
+    blocks?: {
+      findText?: (input: { text: string; limit?: number }) => Promise<unknown> | unknown;
+    };
   } | null;
   authoring?: {
     pastePlainText?: (input: { text: string; target?: unknown; mode?: 'direct' | 'tracked' }) => Promise<unknown> | unknown;
@@ -37,8 +43,21 @@ interface SuperDocLike {
   exportEditorsToDOCX?: (options?: Record<string, unknown>) => Promise<Blob[]>;
   ui?: {
     search?: {
-      open?: () => void;
-      find?: (query: string) => void;
+      open?: () => unknown;
+      find?: (query: string, options?: Record<string, unknown>) => { total?: number; activeIndex?: number } | undefined;
+      next?: () => unknown;
+      observe?: (listener: (snapshot: { query?: string; total?: number; activeIndex?: number }) => void) => () => void;
+    };
+    viewport?: {
+      scrollIntoView?: (input: {
+        target: unknown;
+        block?: 'start' | 'center' | 'end' | 'nearest';
+        behavior?: 'auto' | 'instant' | 'smooth';
+      }) => Promise<{ success?: boolean }>;
+    };
+    selection?: {
+      apply?: (target: unknown) => unknown;
+      applyAndWait?: (target: unknown) => Promise<unknown>;
     };
     commands?: {
       executeAsync?: (id: string, payload?: unknown) => Promise<unknown>;
@@ -224,34 +243,326 @@ export async function replaceSelectionInEditor(
   return false;
 }
 
-/** 在 SuperDoc 编辑器中搜索并高亮定位指定关键词（用于校验问题点击定位）。 */
+/** 从可能含 Markdown 表格竖线/符号的原文摘录中，拆出可在 Word 单元格/段落中命中的干净候选词组（优先长特征短语，短通用词兜底）。 */
+export function buildLocateCandidates(rawInputs: Array<string | undefined | null>): string[] {
+  const collected: Array<{ text: string; order: number; priority: number }> = [];
+  const seen = new Set<string>();
+  let order = 0;
+
+  const push = (value: string, bonus = 0) => {
+    const clean = value.replace(/\s+/g, ' ').trim();
+    if (clean.length < 2 || /^[\d.\-—_|:/%分项第章节（）()]+$/.test(clean) || seen.has(clean)) {
+      return;
+    }
+    seen.add(clean);
+    // 6~22 字的连续短语辨识度最高（如「投标报价超过采购预算」），2~4 字通用词（如「价格」「服务」）降权放到最后兜底
+    const lenScore = clean.length >= 8 && clean.length <= 22
+      ? 30
+      : clean.length >= 6
+        ? 22
+        : clean.length >= 4
+          ? 10
+          : 1;
+    collected.push({ text: clean, order: order++, priority: lenScore + bonus });
+  };
+
+  for (let inputIdx = 0; inputIdx < rawInputs.length; inputIdx += 1) {
+    const raw = rawInputs[inputIdx];
+    if (!raw || raw.trim() === '') {
+      continue;
+    }
+    const stripped = raw
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/[*#`_~>]+/g, ' ')
+      .replace(/^\s*[-:]{3,}\s*$/gm, ' ');
+
+    const parts = stripped
+      .split(/[|\n\r]+/)
+      .map((part) => part.replace(/\s+/g, ' ').trim())
+      .filter((part) => part.length >= 2 && !/^[:\-\s]+$/.test(part));
+
+    const inputBonus = inputIdx === 0 ? 4 : inputIdx === 1 ? 2 : 0;
+
+    for (const part of parts) {
+      // 去掉行首编号（如 "1." "（1）"）得到更易命中正文/单元格的纯文本
+      const noLeadingNum = part.replace(/^(?:[（(]?[\d一二三四五六七八九十]+[）).、．]\s*)+/, '').trim();
+      const work = noLeadingNum.length >= 4 ? noLeadingNum : part;
+
+      if (work.length <= 22) {
+        push(work, inputBonus);
+      } else {
+        // 长句按标点切出最有辨识度的短语
+        const subparts = work
+          .split(/[。；;，,：:]+/)
+          .map((item) => item.trim())
+          .filter((item) => item.length >= 5);
+        for (const sub of subparts.slice(0, 4)) {
+          const cleanSub = sub.replace(/^(?:[（(]?[\d一二三四五六七八九十]+[）).、．]\s*)+/, '').trim();
+          if (cleanSub.length >= 5) {
+            push(cleanSub.slice(0, 20), inputBonus + 2);
+          }
+        }
+        push(work.slice(0, 20), inputBonus);
+      }
+    }
+  }
+
+  return collected
+    .sort((a, b) => (b.priority - a.priority) || (a.order - b.order))
+    .map((item) => item.text)
+    .slice(0, 14);
+}
+
+function contextTokensOf(rawInputs: Array<string | undefined | null>): string[] {
+  const joined = rawInputs.filter(Boolean).join(' ');
+  const tokens = joined
+    .replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/g, ' ')
+    .split(/\s+/)
+    .flatMap((part) => {
+      if (part.length < 2) {
+        return [];
+      }
+      if (part.length <= 6) {
+        return [part.toLowerCase()];
+      }
+      const grams: string[] = [];
+      for (let i = 0; i <= part.length - 4; i += 3) {
+        grams.push(part.slice(i, i + 4).toLowerCase());
+      }
+      return grams;
+    });
+  return Array.from(new Set(tokens)).slice(0, 24);
+}
+
+async function waitForSearchMatch(
+  search: NonNullable<NonNullable<SuperDocLike['ui']>['search']>,
+  query: string,
+  timeoutMs = 700,
+): Promise<boolean> {
+  const initial = search.find?.(query, { caseSensitive: false });
+  if (initial && (initial.total ?? 0) > 0) {
+    if ((initial.activeIndex ?? -1) < 0) {
+      search.next?.();
+    }
+    return true;
+  }
+  if (!search.observe) {
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let unsub: (() => void) | undefined;
+    const finish = (matched: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timer);
+      unsub?.();
+      resolve(matched);
+    };
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
+    unsub = search.observe!((snapshot) => {
+      if (snapshot.query === query && (snapshot.total ?? 0) > 0) {
+        if ((snapshot.activeIndex ?? -1) < 0) {
+          search.next?.();
+        }
+        finish(true);
+      }
+    });
+  });
+}
+
+export interface LocateOptions {
+  /** 是否优先命中表格内的条目（如评分点、表格要求）。 */
+  preferTable?: boolean;
+}
+
+/**
+ * 在 SuperDoc 编辑器中定位并滚动显示指定关键词（兼容只读 viewing 模式与跨页虚拟渲染）。
+ * 支持传入单个关键词或候选列表；返回实际命中的关键词，未命中返回 null。
+ */
 export async function locateTextInEditor(
   instance: SuperDocInstance | null,
-  query: string,
-): Promise<boolean> {
-  const keyword = query.trim();
-  if (!instance || keyword === '') {
-    return false;
+  queryOrCandidates: string | Array<string | undefined | null>,
+  options: LocateOptions = {},
+): Promise<string | null> {
+  const rawList = Array.isArray(queryOrCandidates) ? queryOrCandidates : [queryOrCandidates];
+  const candidates = buildLocateCandidates(rawList);
+  if (!instance || candidates.length === 0) {
+    return null;
   }
+  const contextTokens = contextTokensOf(rawList);
   const host = instance as unknown as SuperDocLike;
-  try {
+  const editor = host.activeEditor;
+
+  for (const keyword of candidates) {
+    // 1. 优先通过 Document API query.match 拿到全部匹配，按上下文重合度 + 表格优先选出最准确的那一条再滚动
+    if (editor?.doc?.query?.match) {
+      try {
+        const res = await editor.doc.query.match({
+          kind: 'text',
+          text: keyword,
+          caseSensitive: false,
+        });
+        type MatchCandidate = {
+          target?: unknown;
+          snippet?: string;
+          address?: { nodeType?: string };
+          blocks?: Array<{ blockId?: string; nodeType?: string; range?: { start: number; end: number } }>;
+        };
+        const items = (res && typeof res === 'object' && Array.isArray((res as { items?: unknown }).items))
+          ? (res as { items: MatchCandidate[] }).items
+          : [];
+
+        if (items.length > 0) {
+          const scoreMatch = (item: MatchCandidate): number => {
+            const snippet = (item.snippet ?? '').toLowerCase();
+            let score = 0;
+            for (const token of contextTokens) {
+              if (snippet.includes(token)) {
+                score += token.length >= 4 ? 3 : 1;
+              }
+            }
+            const nodeType = item.blocks?.[0]?.nodeType ?? item.address?.nodeType ?? '';
+            const inTable = /table/i.test(nodeType);
+            if (options.preferTable) {
+              if (inTable) {
+                score += 12;
+              }
+              if (/分值|得分|评分|评审|基准价|满分|\d+\s*分/.test(snippet)) {
+                score += 6;
+              }
+            }
+            return score;
+          };
+
+          let bestIndex = 0;
+          let bestScore = -1;
+          items.forEach((item, index) => {
+            const s = scoreMatch(item);
+            if (s > bestScore) {
+              bestScore = s;
+              bestIndex = index;
+            }
+          });
+
+          const best = items[bestIndex];
+          const firstBlock = best?.blocks?.[0];
+          if (best && firstBlock?.blockId && firstBlock.range) {
+            const textAddress = {
+              kind: 'text',
+              blockId: firstBlock.blockId,
+              range: firstBlock.range,
+            };
+
+            // 若当前候选本身非常唯一（或命中第 1 条），顺便打开搜索高亮；再执行精确滚动，避免搜索框把页面拉回第 1 处
+            if (host.ui?.search?.find && (items.length === 1 || bestIndex === 0)) {
+              try {
+                host.ui.search.open?.();
+                host.ui.search.find(keyword, { caseSensitive: false });
+              } catch {
+                // 忽略高亮异常
+              }
+            } else if (host.ui?.search?.find) {
+              try {
+                host.ui.search.open?.();
+                await waitForSearchMatch(host.ui.search, keyword, 400);
+                for (let step = 0; step < bestIndex; step += 1) {
+                  host.ui.search.next?.();
+                }
+              } catch {
+                // 下面仍会用 viewport.scrollIntoView 精准滚动
+              }
+            }
+
+            if (host.ui?.viewport?.scrollIntoView) {
+              await host.ui.viewport.scrollIntoView({
+                target: textAddress,
+                block: 'center',
+                behavior: 'smooth',
+              }).catch(() => undefined);
+            }
+            if (best.target && host.ui?.selection?.apply) {
+              try {
+                host.ui.selection.apply(best.target);
+              } catch {
+                // 只读模式忽略选区异常
+              }
+            }
+            return keyword;
+          }
+        }
+      } catch {
+        // 回退到 blocks.findText / ui.search
+      }
+    }
+
+    // 2. 回退通过 blocks.findText 找到包含文本的块并滚动
+    if (editor?.doc?.blocks?.findText && host.ui?.viewport?.scrollIntoView) {
+      try {
+        const found = await editor.doc.blocks.findText({ text: keyword, limit: 10 });
+        const matches = (found && typeof found === 'object' && Array.isArray((found as { matches?: unknown }).matches))
+          ? (found as { matches: Array<{ nodeId?: string; nodeType?: string; preview?: string }> }).matches
+          : [];
+        if (matches.length > 0) {
+          const picked = [...matches].sort((a, b) => {
+            const scoreOf = (m: { nodeType?: string; preview?: string }) => {
+              const p = (m.preview ?? '').toLowerCase();
+              let s = contextTokens.filter((t) => p.includes(t)).length * 2;
+              if (options.preferTable && /table/i.test(m.nodeType ?? '')) {
+                s += 10;
+              }
+              return s;
+            };
+            return scoreOf(b) - scoreOf(a);
+          })[0];
+          if (picked?.nodeId) {
+            await host.ui.viewport.scrollIntoView({
+              target: { kind: 'text', blockId: picked.nodeId, range: { start: 0, end: 1 } },
+              block: 'center',
+              behavior: 'smooth',
+            }).catch(() => undefined);
+            if (host.ui?.search?.find) {
+              host.ui.search.open?.();
+              await waitForSearchMatch(host.ui.search, keyword, 400);
+            }
+            return keyword;
+          }
+        }
+      } catch {
+        // 继续尝试 ui.search
+      }
+    }
+
+    // 3. 通过 ui.search.find + observe 等待异步匹配并跳转到第一条
     if (host.ui?.search?.find) {
-      host.ui.search.open?.();
-      host.ui.search.find(keyword);
-      return true;
+      try {
+        host.ui.search.open?.();
+        const matched = await waitForSearchMatch(host.ui.search, keyword, 600);
+        if (matched) {
+          return keyword;
+        }
+      } catch {
+        // 继续下一条候选
+      }
     }
-  } catch {
-    // 回退 authoring.setSelectionByText
-  }
-  try {
-    if (host.activeEditor?.authoring?.setSelectionByText) {
-      await host.activeEditor.authoring.setSelectionByText({ text: keyword, focus: true });
-      return true;
+
+    // 4. 最后回退 authoring.setSelectionByText
+    if (editor?.authoring?.setSelectionByText) {
+      try {
+        const res = await editor.authoring.setSelectionByText({ text: keyword, focus: true });
+        if (res && (res as { ok?: boolean; success?: boolean }).ok !== false && (res as { success?: boolean }).success !== false) {
+          return keyword;
+        }
+      } catch {
+        // 继续下一条候选
+      }
     }
-  } catch {
-    return false;
   }
-  return false;
+
+  return null;
 }
 
 function readBlobAsDataUri(blob: Blob): Promise<string> {
