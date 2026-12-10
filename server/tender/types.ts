@@ -312,6 +312,31 @@ export interface ScoringValidationItem {
   locateHint?: string;
 }
 
+export interface TablePageCheckDetail {
+  rowIndex: number;
+  rowLabel: string;
+  claimedText: string;
+  claimedPages: number[];
+  actualPages: number[];
+  status: ValidationStatus;
+  reason: string;
+  locateHint?: string;
+}
+
+export interface PageCheckSummary {
+  enabled: boolean;
+  available: boolean;
+  totalPdfPages: number;
+  pageOffset: number;
+  checkedRows: number;
+  matchedRows: number;
+  mismatchRows: number;
+  driftRows?: number;
+  outOfRangeRows: number;
+  missingRows: number;
+  notice?: string;
+}
+
 export interface TableValidationItem {
   id: string;
   tableTitle: string;
@@ -327,12 +352,14 @@ export interface TableValidationItem {
   placeholderCount: number;
   detail: string;
   locateHint?: string;
+  pageChecks?: TablePageCheckDetail[];
 }
 
 export interface DocxValidationReport {
   checkedAt: string;
   filename: string;
   usedAi: boolean;
+  pageCheck?: PageCheckSummary;
   summary: {
     passed: boolean;
     errorCount: number;

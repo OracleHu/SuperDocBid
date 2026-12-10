@@ -300,6 +300,31 @@ export interface ScoringValidationItem {
   locateHint?: string;
 }
 
+export interface TablePageCheckDetail {
+  rowIndex: number;
+  rowLabel: string;
+  claimedText: string;
+  claimedPages: number[];
+  actualPages: number[];
+  status: ValidationStatus;
+  reason: string;
+  locateHint?: string;
+}
+
+export interface PageCheckSummary {
+  enabled: boolean;
+  available: boolean;
+  totalPdfPages: number;
+  pageOffset: number;
+  checkedRows: number;
+  matchedRows: number;
+  mismatchRows: number;
+  driftRows?: number;
+  outOfRangeRows: number;
+  missingRows: number;
+  notice?: string;
+}
+
 export interface TableValidationItem {
   id: string;
   tableTitle: string;
@@ -315,12 +340,14 @@ export interface TableValidationItem {
   placeholderCount: number;
   detail: string;
   locateHint?: string;
+  pageChecks?: TablePageCheckDetail[];
 }
 
 export interface DocxValidationReport {
   checkedAt: string;
   filename: string;
   usedAi: boolean;
+  pageCheck?: PageCheckSummary;
   summary: {
     passed: boolean;
     errorCount: number;
@@ -1016,11 +1043,23 @@ export async function updateTenderSpec(
   };
 }
 
+export interface ValidationProgressEvent {
+  percent: number;
+  stage: string;
+  detail: string;
+}
+
 export async function validateBidDocx(
   tenderId: string,
   fileBlob: Blob | null,
   filename: string,
-  options: { useAi?: boolean; templateId?: string; signal?: AbortSignal } = {},
+  options: {
+    useAi?: boolean;
+    checkPages?: boolean;
+    templateId?: string;
+    signal?: AbortSignal;
+    onProgress?: (event: ValidationProgressEvent) => void;
+  } = {},
 ): Promise<DocxValidationReport> {
   const form = new FormData();
   if (fileBlob) {
@@ -1035,13 +1074,77 @@ export async function validateBidDocx(
   if (options.useAi) {
     form.append('useAi', 'true');
   }
+  if (options.checkPages) {
+    form.append('checkPages', 'true');
+  }
+  const wantStream = Boolean(options.onProgress);
+  if (wantStream) {
+    form.append('stream', 'true');
+  }
   const response = await fetch(`/api/tenders/${encodeURIComponent(tenderId)}/validate`, {
     method: 'POST',
+    headers: wantStream ? { Accept: 'application/x-ndjson' } : undefined,
     signal: options.signal,
     body: form,
   });
   if (!response.ok) {
     throw new Error(await readError(response));
   }
-  return (await response.json()) as DocxValidationReport;
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!contentType.includes('application/x-ndjson') || !response.body) {
+    return (await response.json()) as DocxValidationReport;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalReport: DocxValidationReport | null = null;
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) {
+      return;
+    }
+    const parsed = JSON.parse(line) as {
+      type?: string;
+      percent?: number;
+      stage?: string;
+      detail?: string;
+      report?: DocxValidationReport;
+      message?: string;
+    };
+    if (parsed.type === 'progress' && typeof parsed.percent === 'number') {
+      options.onProgress?.({
+        percent: parsed.percent,
+        stage: parsed.stage ?? '校验中',
+        detail: parsed.detail ?? '',
+      });
+    } else if (parsed.type === 'result' && parsed.report) {
+      finalReport = parsed.report;
+    } else if (parsed.type === 'error') {
+      throw new Error(parsed.message || '文档校验失败。');
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    let nl = buffer.indexOf('\n');
+    while (nl >= 0) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      processLine(line);
+      nl = buffer.indexOf('\n');
+    }
+  }
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+  if (!finalReport) {
+    throw new Error('校验连接提前中断，未收到校验结果。');
+  }
+  return finalReport;
 }

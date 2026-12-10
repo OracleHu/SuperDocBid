@@ -11,15 +11,24 @@ import JSZip from 'jszip';
 import { z } from 'zod';
 import { parseModelJson, sanitizeModelText } from '../../shared/model-messages';
 import type { TenderEnv } from './env';
+import { convertDocxBytesToPdfPages, type PdfPageText } from './export-pdf';
 import type {
   DocxValidationReport,
+  PageCheckSummary,
   RequiredTable,
   ScoringValidationItem,
+  TablePageCheckDetail,
   TableValidationItem,
   TenderSpecJson,
   TextValidationItem,
   ValidationStatus,
 } from './types';
+
+export interface ValidationProgressEvent {
+  percent: number;
+  stage: string;
+  detail: string;
+}
 
 export interface ParsedParagraph {
   index: number;
@@ -236,25 +245,198 @@ function findPlaceholdersInText(text: string): string[] {
   return hits;
 }
 
-function parseTableXml(tblXml: string, index: number, titleHint: string): ParsedTable {
-  const trList = extractDirectTags(tblXml, 'w:tr');
-  const matrix: string[][] = [];
-  for (const tr of trList) {
-    const tcList = extractDirectTags(tr, 'w:tc');
-    const row = tcList.map((tc) => extractXmlText(tc));
-    if (row.length > 0) {
-      matrix.push(row);
+interface ExpandedCell {
+  text: string;
+  isOriginal: boolean;
+  gridSpan: number;
+  vMergeContinue: boolean;
+}
+
+interface ExpandedRow {
+  cells: ExpandedCell[];
+  isTblHeader: boolean;
+  physicalCellCount: number;
+}
+
+function parseCellMergeProps(tcXml: string): { gridSpan: number; vMerge: 'none' | 'restart' | 'continue' } {
+  const tcPr = extractDirectTags(tcXml, 'w:tcPr')[0] ?? '';
+  let gridSpan = 1;
+  const spanMatch = /<w:gridSpan\b[^>]*w:val="(\d+)"/i.exec(tcPr);
+  if (spanMatch) {
+    const parsed = Number.parseInt(spanMatch[1] ?? '1', 10);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 50) {
+      gridSpan = parsed;
     }
   }
-  const nonEmptyStart = matrix.findIndex((row) => row.some((cell) => cell !== ''));
-  const headers = nonEmptyStart >= 0 ? (matrix[nonEmptyStart] ?? []) : [];
-  const rows = nonEmptyStart >= 0 ? matrix.slice(nonEmptyStart + 1) : [];
+  let vMerge: 'none' | 'restart' | 'continue' = 'none';
+  const vmMatch = /<w:vMerge\b([^>]*)\/?>/i.exec(tcPr);
+  if (vmMatch) {
+    const attrs = vmMatch[1] ?? '';
+    vMerge = /w:val="restart"/i.test(attrs) ? 'restart' : 'continue';
+  }
+  return { gridSpan, vMerge };
+}
+
+function looksLikeHeaderContinuationRow(row: ExpandedRow): boolean {
+  const texts = row.cells.map((c) => c.text.trim()).filter((t) => t !== '');
+  if (texts.length === 0) {
+    return false;
+  }
+  // 如果第一列已是序号数字（1、2、一），则一定是数据行而非表头
+  const firstCell = row.cells[0]?.text.trim() ?? '';
+  if (/^(?:\d{1,3}|[一二三四五六七八九十]+[、.．]?)$/.test(firstCell)) {
+    return false;
+  }
+  // 如果某列已包含具体页码或长段落句子，则是数据行
+  if (texts.some((t) => t.length > 26 || /^P\d+/i.test(t) || /^第\d+页$/.test(t))) {
+    return false;
+  }
+  return true;
+}
+
+function parseTableXml(tblXml: string, index: number, titleHint: string): ParsedTable {
+  const trList = extractDirectTags(tblXml, 'w:tr');
+  const expandedRows: ExpandedRow[] = [];
+  const activeVMerge = new Map<number, string>();
+
+  for (const tr of trList) {
+    const trPr = extractDirectTags(tr, 'w:trPr')[0] ?? '';
+    const isTblHeader = /<w:tblHeader\b/i.test(trPr);
+    const tcList = extractDirectTags(tr, 'w:tc');
+    if (tcList.length === 0) {
+      continue;
+    }
+
+    const cells: ExpandedCell[] = [];
+    let colIdx = 0;
+
+    for (const tc of tcList) {
+      const { gridSpan, vMerge } = parseCellMergeProps(tc);
+      const rawText = extractXmlText(tc);
+
+      for (let offset = 0; offset < gridSpan; offset += 1) {
+        const curCol = colIdx + offset;
+        if (vMerge === 'continue') {
+          const inherited = activeVMerge.get(curCol) ?? rawText;
+          cells.push({
+            text: inherited,
+            isOriginal: false,
+            gridSpan,
+            vMergeContinue: true,
+          });
+        } else {
+          if (vMerge === 'restart') {
+            activeVMerge.set(curCol, rawText);
+          } else {
+            activeVMerge.delete(curCol);
+          }
+          cells.push({
+            text: rawText,
+            isOriginal: offset === 0,
+            gridSpan,
+            vMergeContinue: false,
+          });
+        }
+      }
+      colIdx += gridSpan;
+    }
+
+    if (cells.length > 0) {
+      expandedRows.push({
+        cells,
+        isTblHeader,
+        physicalCellCount: tcList.length,
+      });
+    }
+  }
+
+  let effectiveTitleHint = titleHint;
+  let startRow = expandedRows.findIndex((row) => row.cells.some((c) => c.text !== ''));
+  if (startRow < 0) {
+    return {
+      index,
+      titleHint: effectiveTitleHint,
+      headers: [],
+      rows: [],
+      emptyCellCount: 0,
+      placeholderCells: [],
+    };
+  }
+
+  // 若首行是整行合并的表格标题横幅（仅 1 个物理单元格且跨 >= 3 列，后面还有行），将其作为表题，真正表头从下一行起
+  const firstRow = expandedRows[startRow];
+  if (
+    firstRow
+    && firstRow.physicalCellCount === 1
+    && firstRow.cells.length >= 3
+    && startRow + 1 < expandedRows.length
+  ) {
+    const banner = firstRow.cells[0]?.text.trim() ?? '';
+    if (banner.length >= 2 && banner.length <= 60) {
+      if (!effectiveTitleHint || /表|清单|索引|偏离/.test(banner)) {
+        effectiveTitleHint = banner;
+      }
+      startRow += 1;
+    }
+  }
+
+  // 检测多行表头（支持显式 <w:tblHeader/> 或首行有横向合并/次行有纵向续合）
+  let headerEnd = startRow;
+  const maxHeaderEnd = Math.min(expandedRows.length - 1, startRow + 2);
+  const firstHeaderRow = expandedRows[startRow];
+  const firstHeaderHasSpan = Boolean(firstHeaderRow?.cells.some((c) => c.gridSpan > 1));
+
+  for (let r = startRow + 1; r <= maxHeaderEnd; r += 1) {
+    const candidate = expandedRows[r];
+    if (!candidate) {
+      break;
+    }
+    const hasVMergeFromHeader = candidate.cells.some((c) => c.vMergeContinue);
+    if (candidate.isTblHeader) {
+      headerEnd = r;
+      continue;
+    }
+    if ((firstHeaderHasSpan || hasVMergeFromHeader) && looksLikeHeaderContinuationRow(candidate)) {
+      headerEnd = r;
+      continue;
+    }
+    break;
+  }
+
+  const headerSlice = expandedRows.slice(startRow, headerEnd + 1);
+  const maxCols = Math.max(
+    ...expandedRows.slice(startRow).map((row) => row.cells.length),
+    0,
+  );
+  const headers: string[] = [];
+  for (let c = 0; c < maxCols; c += 1) {
+    const parts: string[] = [];
+    for (const hRow of headerSlice) {
+      const text = (hRow.cells[c]?.text ?? '').trim();
+      if (text !== '' && parts[parts.length - 1] !== text && !parts.includes(text)) {
+        parts.push(text);
+      }
+    }
+    headers.push(parts.join('-'));
+  }
+
+  const dataExpandedRows = expandedRows.slice(headerEnd + 1);
+  const rows: string[][] = dataExpandedRows.map((row) => {
+    const padded = row.cells.map((c) => c.text);
+    while (padded.length < maxCols) {
+      padded.push('');
+    }
+    return padded;
+  });
 
   let emptyCellCount = 0;
   const placeholderCells: string[] = [];
-  for (const row of rows) {
-    for (const cell of row) {
-      const trimmed = cell.trim();
+  for (const row of dataExpandedRows) {
+    for (const cell of row.cells) {
+      if (!cell.isOriginal) {
+        continue;
+      }
+      const trimmed = cell.text.trim();
       if (trimmed === '') {
         emptyCellCount += 1;
       } else {
@@ -268,7 +450,7 @@ function parseTableXml(tblXml: string, index: number, titleHint: string): Parsed
 
   return {
     index,
-    titleHint,
+    titleHint: effectiveTitleHint,
     headers,
     rows,
     emptyCellCount,
@@ -870,7 +1052,10 @@ function runTextChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): TextVali
 
 function isScoringTable(table: ParsedTable): boolean {
   const headText = `${table.titleHint} ${table.headers.join(' ')}`;
-  return /评分|评审|得分|打分/.test(headText) && /索引|自评|页码|章节|对应|响应|标准|分值/.test(headText);
+  return (
+    (/评分|评审|得分|打分/.test(headText) && /索引|自评|页码|页次|所在页|起止页|章节|对应|响应|标准|分值/.test(headText))
+    || (/索引表|目录索引|响应索引/.test(headText) && /页码|页次|所在页|起止页/.test(headText))
+  );
 }
 
 function isDeviationTable(table: ParsedTable): boolean {
@@ -1007,6 +1192,22 @@ function tableTypeKeywords(tableType: RequiredTable['tableType']): RegExp {
 }
 
 function matchTableScore(required: RequiredTable, candidate: ParsedTable): number {
+  const headJoined = `${candidate.titleHint} ${candidate.headers.join(' ')}`;
+  // 防止评分索引表误匹配到偏离表，或偏离表误匹配到评分索引表
+  if (
+    (required.tableType === 'deviation_tech' || required.tableType === 'deviation_commercial')
+    && isScoringTable(candidate)
+    && !isDeviationTable(candidate)
+  ) {
+    return 0;
+  }
+  if (
+    required.tableType === 'scoring_index'
+    && isDeviationTable(candidate)
+    && !isScoringTable(candidate)
+  ) {
+    return 0;
+  }
   let score = 0;
   const targetTitle = normalizeText(required.tableTitle);
   const candTitle = normalizeText(candidate.titleHint);
@@ -1019,18 +1220,20 @@ function matchTableScore(required: RequiredTable, candidate: ParsedTable): numbe
       score += hits * 2;
     }
   }
-  const headJoined = `${candidate.titleHint} ${candidate.headers.join(' ')}`;
   if (tableTypeKeywords(required.tableType).test(headJoined)) {
     score += 5;
   }
-  const colHits = required.columns.filter((col) => {
+  for (const col of required.columns) {
     const colNorm = normalizeText(col);
-    return candidate.headers.some((h) => {
+    const matched = candidate.headers.some((h) => {
       const hNorm = normalizeText(h);
       return hNorm !== '' && (hNorm.includes(colNorm) || colNorm.includes(hNorm));
     });
-  }).length;
-  score += colHits * 2;
+    if (matched) {
+      // 「序号」「编号」「备注」属于通用列，降权避免仅靠序号误匹配
+      score += /^(?:序号|编号|备注)$/.test(col.trim()) ? 0.5 : 2;
+    }
+  }
   return score;
 }
 
@@ -1114,11 +1317,13 @@ function inspectTableBody(table: ParsedTable, kind: RequiredTable['tableType'] |
 
 function runTableChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): {
   items: TableValidationItem[];
+  tableByItemId: Map<string, ParsedTable>;
   requiredMatched: number;
   requiredTotal: number;
 } {
   const requiredTables = (spec.formatSpec.requiredTables ?? []).filter((item) => item.enabled !== false);
   const items: TableValidationItem[] = [];
+  const tableByItemId = new Map<string, ParsedTable>();
   const matchedIndexes = new Set<number>();
   let requiredMatched = 0;
 
@@ -1177,8 +1382,10 @@ function runTableChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): {
         ? 'warning'
         : 'pass';
 
+    const itemId = required.tableId || `REQ-TBL-${items.length + 1}`;
+    tableByItemId.set(itemId, bestTable);
     items.push({
-      id: required.tableId || `REQ-TBL-${items.length + 1}`,
+      id: itemId,
       tableTitle: required.tableTitle,
       tableType: required.tableType,
       isMandatory: required.isMandatory,
@@ -1213,8 +1420,10 @@ function runTableChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): {
         ? 'warning'
         : 'pass';
 
+    const itemId = `DOC-TBL-${table.index + 1}`;
+    tableByItemId.set(itemId, table);
     items.push({
-      id: `DOC-TBL-${table.index + 1}`,
+      id: itemId,
       tableTitle: label,
       tableType: kind,
       isMandatory: false,
@@ -1236,8 +1445,655 @@ function runTableChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): {
 
   return {
     items,
+    tableByItemId,
     requiredMatched,
     requiredTotal: requiredTables.length,
+  };
+}
+
+export interface ParsedPageReferences {
+  ranges: Array<{ start: number; end: number }>;
+  pages: number[];
+  invalidOrder: boolean;
+}
+
+/** 解析评分索引表页码单元格（支持 38、P38、第38页、38-42、P38~P42、12、15-18 等格式），自动过滤日期/章节号/金额。 */
+export function parsePageReferences(raw: string): ParsedPageReferences {
+  const cleaned = raw
+    .replace(/\d{4}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?/g, ' ')
+    .replace(/\d+\.\d+(?:\.\d+)*/g, ' ')
+    .replace(/\d+(?:\.\d+)?\s*(?:万元|元|分|年|个月|月|天|日|周|%|‰|套|台|项|人|个|次)/g, ' ')
+    .replace(/第\s*[一二三四五六七八九十百\d]+\s*[章节条款部分]/g, ' ');
+
+  const ranges: Array<{ start: number; end: number }> = [];
+  let invalidOrder = false;
+
+  const rangePattern = /(?:P|p\.?|第)?\s*(\d{1,4})\s*(?:页)?\s*[-~—–至到]\s*(?:P|p\.?|第)?\s*(\d{1,4})\s*(?:页)?/g;
+  const consumed = cleaned.replace(rangePattern, (_full, left: string, right: string) => {
+    const start = Number(left);
+    const end = Number(right);
+    if (Number.isInteger(start) && Number.isInteger(end)) {
+      if (start > end) {
+        invalidOrder = true;
+      }
+      ranges.push({ start, end });
+    }
+    return ' ';
+  });
+
+  const singlePattern = /(?:P|p\.?|第)?\s*(\d{1,4})\s*(?:页)?/g;
+  let match: RegExpExecArray | null;
+  while ((match = singlePattern.exec(consumed)) !== null) {
+    const num = Number(match[1]);
+    if (Number.isInteger(num)) {
+      ranges.push({ start: num, end: num });
+    }
+  }
+
+  const pageSet = new Set<number>();
+  for (const range of ranges) {
+    const lo = Math.min(range.start, range.end);
+    const hi = Math.max(range.start, range.end);
+    const cappedHi = Math.min(hi, lo + 80);
+    for (let p = lo; p <= cappedHi; p += 1) {
+      pageSet.add(p);
+    }
+  }
+
+  return {
+    ranges,
+    pages: Array.from(pageSet).sort((a, b) => a - b),
+    invalidOrder,
+  };
+}
+
+function detectPageOffset(pdfPages: PdfPageText[]): number {
+  const counts = new Map<number, number>();
+  let printedCount = 0;
+  for (const page of pdfPages) {
+    if (page.printedPage === null) {
+      continue;
+    }
+    const delta = page.pdfPage - page.printedPage;
+    if (delta < 0) {
+      continue;
+    }
+    printedCount += 1;
+    counts.set(delta, (counts.get(delta) ?? 0) + 1);
+  }
+  if (printedCount < 2) {
+    return 0;
+  }
+  let bestDelta = 0;
+  let bestCount = 0;
+  for (const [delta, count] of counts.entries()) {
+    if (count > bestCount || (count === bestCount && delta < bestDelta)) {
+      bestDelta = delta;
+      bestCount = count;
+    }
+  }
+  return bestCount >= 2 ? bestDelta : 0;
+}
+
+function displayPageOf(page: PdfPageText, offset: number): number {
+  if (page.printedPage !== null) {
+    return page.printedPage;
+  }
+  if (offset > 0 && page.pdfPage > offset) {
+    return page.pdfPage - offset;
+  }
+  return page.pdfPage;
+}
+
+function isTocPdfPage(text: string): boolean {
+  const trimmed = text.trim();
+  if (/^目\s*录\b/.test(trimmed)) {
+    return true;
+  }
+  const leaderMatches = trimmed.match(/(?:\.{4,}|…{2,}|·{4,})\s*\d{1,4}/g);
+  return (leaderMatches?.length ?? 0) >= 4;
+}
+
+function detectTablePdfPages(pdfPages: PdfPageText[], table: ParsedTable): Set<number> {
+  const result = new Set<number>();
+  const titleNorm = normalizeText(table.titleHint);
+  const headerTokens = table.headers
+    .map((h) => normalizeText(h))
+    .filter((h) => h.length >= 2);
+  const rowSignatures = table.rows
+    .map((row) => row.find((cell) => cell.trim().length >= 3 && !/^\d+$/.test(cell.trim())) ?? '')
+    .map((cell) => normalizeText(cell).slice(0, 12))
+    .filter((sig) => sig.length >= 3);
+
+  for (const page of pdfPages) {
+    const pageNorm = normalizeText(page.text);
+    const titleHit = titleNorm.length >= 4 && pageNorm.includes(titleNorm.slice(0, Math.min(12, titleNorm.length)));
+    const headerHits = headerTokens.filter((h) => pageNorm.includes(h)).length;
+    const rowHits = rowSignatures.filter((sig) => pageNorm.includes(sig)).length;
+    if ((titleHit && (headerHits >= 2 || rowHits >= 1)) || (headerHits >= 3 && rowHits >= 2) || rowHits >= 4) {
+      result.add(page.pdfPage);
+    }
+  }
+  return result;
+}
+
+const SCORING_PAGE_COL_PATTERN = /页码|页次|所在页|起止页|页数|位置/;
+const DEVIATION_PAGE_COL_PATTERN = /页码|页次|所在页|起止页|页数|详见.*页|证明.*页|材料.*页|响应.*页/;
+const DEVIATION_NA_PAGE_PATTERN = /^(?:无|无需|无须|不涉及|无需提供|无须提供|见本表|本表已响应|—|--|\/|-|n\/a)$/i;
+
+/** 提取高区分度技术参数、型号与标准号（如 GB/T22239、ISO9001、IP65、16GB、10Gbps、99.99%、S5735-L48T4S）。 */
+export function extractTechTokens(text: string): string[] {
+  const tokens: string[] = [];
+  const patterns = [
+    // 国标/行标/国际标准号：GB/T 22239、ISO 9001、ISO/IEC 27001、YD/T 1234、IEEE 802.3
+    /(?:GB\/T|GB|ISO\/IEC|ISO|IEC|IEEE|YD\/T|GA\/T|JR\/T|SJ\/T|DB\d{2}\/T)\s*[-—]?\s*\d{3,6}(?:\.\d+)?/gi,
+    // 含字母和数字的型号/等级/协议码：IP65、IK10、CMMI5、RAID5、SM4、S5735-L48T4S、C9300-48P、RH2288H、A100
+    /(?<![A-Za-z0-9])(?:[A-Za-z]{1,8}[-/]?\d+[A-Za-z0-9-]*|\d+[A-Za-z]{1,4}\d*[A-Za-z0-9-]*)(?![A-Za-z0-9])/g,
+    // 带单位的关键数值指标：16GB、10Gbps、99.99%、48口、2U、1000W、7×24
+    /(?<![\d.])\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB|Gbps|Mbps|GHz|MHz|kVA|kW|W|V|A|ms|μs|%|‰|口|路|核|U|K|dB)(?![A-Za-z])/gi,
+    /7\s*[*×xX]\s*24/g,
+  ];
+  for (const pattern of patterns) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const normalized = match[0]
+        .toLowerCase()
+        .replace(/\s+/g, '')
+        .replace(/[×*]/g, 'x');
+      // 过滤纯页码（如 p12）和单字母短词
+      if (normalized.length < 3 || /^p\d{1,4}$/.test(normalized)) {
+        continue;
+      }
+      tokens.push(normalized);
+    }
+  }
+  return Array.from(new Set(tokens)).slice(0, 12);
+}
+
+function normalizeForTechMatch(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[×*]/g, 'x');
+}
+
+function extractRowQueryTokens(
+  row: string[],
+  headers: string[],
+  pageColIndexes: Set<number>,
+  spec: TenderSpecJson,
+): {
+  rowLabel: string;
+  phrases: string[];
+  sectionRefs: string[];
+  keywords: string[];
+  techTokens: string[];
+  matchedScoringId?: string;
+} {
+  const descriptiveCells: string[] = [];
+  let rowLabel = '';
+
+  row.forEach((cell, colIdx) => {
+    if (pageColIndexes.has(colIdx)) {
+      return;
+    }
+    const header = headers[colIdx] ?? '';
+    const trimmed = cell.trim();
+    if (trimmed === '') {
+      return;
+    }
+    // 跳过序号、分值、自评分、纯偏离结论列
+    if (
+      /^(?:序号|编号|分值|满分|权重|得分|自评分?)$/.test(header.trim())
+      || /^\d+(?:\.\d+)?分?$/.test(trimmed)
+      || /^(?:无偏离|正偏离|负偏离|完全满足|满足|响应|符合)$/.test(trimmed)
+    ) {
+      return;
+    }
+    descriptiveCells.push(trimmed);
+    if (!rowLabel && trimmed.length >= 2) {
+      rowLabel = trimmed.slice(0, 32);
+    }
+  });
+
+  const joined = descriptiveCells.join(' ');
+  if (!rowLabel) {
+    rowLabel = row.find((c) => c.trim().length >= 2)?.trim().slice(0, 32) ?? '未命名条目';
+  }
+
+  // 提取显式章节编号（如 3.2.1、第3章、第三节）
+  const sectionRefs: string[] = [];
+  const secPattern = /第[一二三四五六七八九十\d]+[章节部分]|(?<!\d)\d+\.\d+(?:\.\d+){0,2}(?!\d)/g;
+  let secMatch: RegExpExecArray | null;
+  while ((secMatch = secPattern.exec(joined)) !== null) {
+    sectionRefs.push(secMatch[0]);
+  }
+
+  // 提取较短的标题短语（排除泛化词）
+  const phrases: string[] = [];
+  for (const cell of descriptiveCells) {
+    const clean = cell.replace(/^(?:详见|见|参见|详见第\d+章|完全响应|满足|响应)/, '').trim();
+    if (clean.length >= 3 && clean.length <= 28 && !/^(?:完全响应|响应|满足|符合|无偏离|详见正文|见正文)$/.test(clean)) {
+      phrases.push(clean);
+    }
+  }
+
+  // 如果该行对应招标书里的某个评分项，把评分项标题也纳入参考
+  let matchedScoringId: string | undefined;
+  const joinedNorm = normalizeText(joined);
+  const joinedLower = joined.toLowerCase();
+  for (const scoring of spec.scoringMatrix.items) {
+    if (scoring.enabled === false) {
+      continue;
+    }
+    const itemNorm = normalizeText(scoring.item);
+    const directMatch =
+      itemNorm.length >= 2
+      && (joinedNorm.includes(itemNorm.slice(0, Math.min(8, itemNorm.length))) || itemNorm.includes(normalizeText(rowLabel)));
+    const itemKeywords = extractKeywords(scoring.item);
+    const kwHits = itemKeywords.filter((kw) => joinedLower.includes(kw)).length;
+    const kwMatch = itemKeywords.length > 0 && kwHits >= Math.max(2, Math.ceil(itemKeywords.length * 0.5));
+    if (directMatch || kwMatch) {
+      matchedScoringId = scoring.itemId;
+      if (scoring.item.trim().length >= 3) {
+        phrases.push(scoring.item.trim());
+      }
+      break;
+    }
+  }
+
+  const keywords = extractKeywords(joined);
+  const techTokens = extractTechTokens(joined);
+  return {
+    rowLabel,
+    phrases: Array.from(new Set(phrases)).slice(0, 6),
+    sectionRefs: Array.from(new Set(sectionRefs)).slice(0, 4),
+    keywords,
+    techTokens,
+    matchedScoringId,
+  };
+}
+
+function scorePageMatch(
+  pageText: string,
+  query: { phrases: string[]; sectionRefs: string[]; keywords: string[]; techTokens: string[] },
+  isToc: boolean,
+): number {
+  const lower = pageText.toLowerCase();
+  const norm = normalizeText(pageText);
+  const compactTech = normalizeForTechMatch(pageText);
+  let score = 0;
+
+  if (query.keywords.length > 0) {
+    const kwHits = query.keywords.filter((kw) => lower.includes(kw)).length;
+    score = Math.max(score, kwHits / query.keywords.length);
+  }
+  if (query.techTokens.length > 0) {
+    const techHits = query.techTokens.filter((token) => compactTech.includes(token)).length;
+    if (techHits > 0) {
+      score = Math.max(score, (techHits / query.techTokens.length) * 0.95) + 0.35;
+    }
+  }
+  for (const phrase of query.phrases) {
+    const pNorm = normalizeText(phrase);
+    if (pNorm.length >= 3 && norm.includes(pNorm)) {
+      score += 0.55;
+      break;
+    }
+  }
+  for (const ref of query.sectionRefs) {
+    if (pageText.includes(ref)) {
+      score += 0.4;
+      break;
+    }
+  }
+
+  return isToc ? score * 0.25 : score;
+}
+
+function getPageCheckColumns(table: ParsedTable, tableType: TableValidationItem['tableType']): {
+  eligible: boolean;
+  isDeviationOnly: boolean;
+  pageCols: number[];
+} {
+  const isScoreIndex = tableType === 'scoring_index' || isScoringTable(table);
+  const isDevTable =
+    tableType === 'deviation_tech'
+    || tableType === 'deviation_commercial'
+    || isDeviationTable(table);
+  if (!isScoreIndex && !isDevTable) {
+    return { eligible: false, isDeviationOnly: false, pageCols: [] };
+  }
+  const pattern = isScoreIndex ? SCORING_PAGE_COL_PATTERN : DEVIATION_PAGE_COL_PATTERN;
+  const pageCols = findColumnIndexes(table.headers, pattern);
+  return {
+    eligible: pageCols.length > 0,
+    isDeviationOnly: !isScoreIndex && isDevTable,
+    pageCols,
+  };
+}
+
+/** 对文档中的评分索引表与带页码列的偏离表执行基于真实 PDF 排版的页码核对。 */
+export function verifyScoringIndexTablePages(
+  tableItems: TableValidationItem[],
+  tableByItemId: Map<string, ParsedTable>,
+  scoringChecks: ScoringValidationItem[],
+  spec: TenderSpecJson,
+  pdfPages: PdfPageText[],
+): PageCheckSummary {
+  const totalPdfPages = pdfPages.length;
+  const pageOffset = detectPageOffset(pdfPages);
+  const totalLogicalPages = Math.max(1, totalPdfPages - pageOffset);
+  const tocPages = new Set(pdfPages.filter((p) => isTocPdfPage(p.text)).map((p) => p.pdfPage));
+
+  let checkedRows = 0;
+  let matchedRows = 0;
+  let mismatchRows = 0;
+  let driftRows = 0;
+  let outOfRangeRows = 0;
+  let missingRows = 0;
+
+  const scoringCheckById = new Map(scoringChecks.map((item) => [item.itemId, item]));
+  const processedTableIndexes = new Set<number>();
+
+  for (const tableItem of tableItems) {
+    if (!tableItem.found) {
+      continue;
+    }
+    const parsedTable = tableByItemId.get(tableItem.id);
+    if (!parsedTable || processedTableIndexes.has(parsedTable.index) || parsedTable.rows.length === 0) {
+      continue;
+    }
+    const colInfo = getPageCheckColumns(parsedTable, tableItem.tableType);
+    if (!colInfo.eligible) {
+      continue;
+    }
+    processedTableIndexes.add(parsedTable.index);
+
+    const primaryPageCol = colInfo.pageCols[0]!;
+    const pageColSet = new Set(colInfo.pageCols);
+    const thisTablePages = detectTablePdfPages(pdfPages, parsedTable);
+
+    const rowDetails: TablePageCheckDetail[] = [];
+
+    parsedTable.rows.forEach((row, rowIndex) => {
+      const wholeRow = row.join(' ').trim();
+      if (wholeRow === '' || /^(?:合计|总计|小计|总分|汇总)(?:\s|$)/.test(wholeRow)) {
+        return;
+      }
+
+      const claimedText = (row[primaryPageCol] ?? '').trim();
+
+      // 偏离表里「无/不涉及/见本表」或无证明要求时的空白页码属于正常情况，不误报
+      if (colInfo.isDeviationOnly) {
+        if (claimedText !== '' && DEVIATION_NA_PAGE_PATTERN.test(claimedText)) {
+          return;
+        }
+        if (claimedText === '' && !EVIDENCE_REQUIREMENT_PATTERN.test(wholeRow)) {
+          return;
+        }
+      }
+
+      const query = extractRowQueryTokens(row, parsedTable.headers, pageColSet, spec);
+      checkedRows += 1;
+
+      const pushDetail = (detail: TablePageCheckDetail) => {
+        rowDetails.push(detail);
+        if (query.matchedScoringId && detail.status !== 'pass') {
+          const sc = scoringCheckById.get(query.matchedScoringId);
+          if (sc) {
+            sc.scoringTablePageOk = false;
+            if (detail.status === 'error' && sc.status !== 'error') {
+              sc.status = 'error';
+            } else if (detail.status === 'warning' && sc.status === 'pass') {
+              sc.status = 'warning';
+            }
+            if (!sc.detail.includes(detail.reason)) {
+              sc.detail = `${sc.detail}；${detail.reason}`;
+            }
+          }
+        }
+      };
+
+      if (claimedText === '' || claimedText === '-' || claimedText === '/' || findPlaceholdersInText(claimedText).length > 0) {
+        missingRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText: claimedText || '（空）',
+          claimedPages: [],
+          actualPages: [],
+          status: 'warning',
+          reason: colInfo.isDeviationOnly
+            ? '该偏离条目涉及证明材料，但页码栏未填写或仍含占位符'
+            : '索引表页码栏未填写或仍含占位符',
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+        return;
+      }
+
+      const parsedRefs = parsePageReferences(claimedText);
+      if (parsedRefs.ranges.length === 0) {
+        missingRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: [],
+          actualPages: [],
+          status: 'warning',
+          reason: `未识别到具体数字页码（当前填「${claimedText}」）`,
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+        return;
+      }
+
+      if (parsedRefs.invalidOrder) {
+        outOfRangeRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: parsedRefs.pages,
+          actualPages: [],
+          status: 'error',
+          reason: `页码范围起止倒置（表填「${claimedText}」）`,
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+        return;
+      }
+
+      const minClaimed = parsedRefs.pages[0] ?? 0;
+      const maxClaimed = parsedRefs.pages[parsedRefs.pages.length - 1] ?? 0;
+      if (minClaimed < 1 || maxClaimed > totalPdfPages) {
+        outOfRangeRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: parsedRefs.pages,
+          actualPages: [],
+          status: 'error',
+          reason: `填写页码（${claimedText}）超出文档总页数（共 ${totalLogicalPages} 页 / PDF ${totalPdfPages} 页）`,
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+        return;
+      }
+
+      if (
+        query.keywords.length === 0
+        && query.phrases.length === 0
+        && query.sectionRefs.length === 0
+        && query.techTokens.length === 0
+      ) {
+        matchedRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: parsedRefs.pages,
+          actualPages: parsedRefs.pages,
+          status: 'pass',
+          reason: '页码在总页数范围内',
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+        return;
+      }
+
+      const claimedSet = new Set(parsedRefs.pages);
+      let claimedBest = 0;
+      let physicalBest = 0;
+      const scoredBodyPages: Array<{ pdfPage: number; displayPage: number; score: number }> = [];
+
+      for (const page of pdfPages) {
+        if (thisTablePages.has(page.pdfPage)) {
+          continue;
+        }
+        const isToc = tocPages.has(page.pdfPage);
+        const score = scorePageMatch(page.text, query, isToc);
+        const disp = displayPageOf(page, pageOffset);
+        if (claimedSet.has(disp)) {
+          claimedBest = Math.max(claimedBest, score);
+        }
+        if (pageOffset > 0 && claimedSet.has(page.pdfPage)) {
+          physicalBest = Math.max(physicalBest, score);
+        }
+        if (!isToc && score > 0) {
+          scoredBodyPages.push({ pdfPage: page.pdfPage, displayPage: disp, score });
+        }
+      }
+
+      scoredBodyPages.sort((a, b) => b.score - a.score || a.pdfPage - b.pdfPage);
+      const topHit = scoredBodyPages[0];
+      const topActualPages = topHit
+        ? Array.from(
+            new Set(
+              scoredBodyPages
+                .filter((entry) => entry.score >= Math.max(0.45, topHit.score * 0.85))
+                .slice(0, 3)
+                .map((entry) => entry.displayPage),
+            ),
+          )
+        : [];
+
+      if (claimedBest >= 0.35) {
+        matchedRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: parsedRefs.pages,
+          actualPages: parsedRefs.pages,
+          status: 'pass',
+          reason: `第 ${claimedText} 页已核对到对应内容`,
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+      } else if (pageOffset > 0 && physicalBest >= 0.45 && claimedBest < 0.25) {
+        driftRows += 1;
+        const expectedDisplay = parsedRefs.pages
+          .map((p) => (p > pageOffset ? p - pageOffset : p))
+          .filter((p) => p >= 1);
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: parsedRefs.pages,
+          actualPages: expectedDisplay,
+          status: 'warning',
+          reason: `表填「${claimedText}」对应的是 PDF 物理页码，正文页脚显示页码为第 ${expectedDisplay.join('、')} 页（存在 ${pageOffset} 页封面/目录偏移）`,
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+      } else if (topHit && topHit.score >= 0.45 && topHit.score >= claimedBest + 0.25 && topActualPages.length > 0) {
+        const minDistance = Math.min(
+          ...topActualPages.flatMap((ap) => parsedRefs.pages.map((cp) => Math.abs(ap - cp))),
+        );
+        if (minDistance >= 1 && minDistance <= 2) {
+          driftRows += 1;
+          pushDetail({
+            rowIndex: rowIndex + 1,
+            rowLabel: query.rowLabel,
+            claimedText,
+            claimedPages: parsedRefs.pages,
+            actualPages: topActualPages,
+            status: 'warning',
+            reason: `疑似排版差异偏移 ${minDistance} 页：表填「${claimedText}」，PDF 排版显示内容位于第 ${topActualPages.join('、')} 页，请结合 Word 最终分页确认`,
+            locateHint: query.rowLabel.slice(0, 24),
+          });
+        } else {
+          mismatchRows += 1;
+          pushDetail({
+            rowIndex: rowIndex + 1,
+            rowLabel: query.rowLabel,
+            claimedText,
+            claimedPages: parsedRefs.pages,
+            actualPages: topActualPages,
+            status: 'error',
+            reason: `页码不符：表填「${claimedText}」，但对应内容实际位于第 ${topActualPages.join('、')} 页（相差 ${minDistance} 页）`,
+            locateHint: query.rowLabel.slice(0, 24),
+          });
+        }
+      } else if (
+        claimedBest === 0
+        && (query.keywords.length >= 2 || query.phrases.length >= 1 || query.techTokens.length >= 1)
+      ) {
+        mismatchRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: parsedRefs.pages,
+          actualPages: topActualPages,
+          status: 'warning',
+          reason: `第 ${claimedText} 页未检索到「${query.rowLabel}」相关内容，请人工核对页码是否准确`,
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+      } else {
+        matchedRows += 1;
+        pushDetail({
+          rowIndex: rowIndex + 1,
+          rowLabel: query.rowLabel,
+          claimedText,
+          claimedPages: parsedRefs.pages,
+          actualPages: parsedRefs.pages,
+          status: 'pass',
+          reason: `第 ${claimedText} 页核对基本一致`,
+          locateHint: query.rowLabel.slice(0, 24),
+        });
+      }
+    });
+
+    if (rowDetails.length > 0) {
+      tableItem.pageChecks = rowDetails;
+      const errCount = rowDetails.filter((d) => d.status === 'error').length;
+      const warnCount = rowDetails.filter((d) => d.status === 'warning').length;
+      const okCount = rowDetails.filter((d) => d.status === 'pass').length;
+      const pageSummaryText = errCount > 0 || warnCount > 0
+        ? `真实页码核对（共 ${totalPdfPages} 页）：${okCount}/${rowDetails.length} 一致${errCount > 0 ? `，${errCount} 处不符/越界` : ''}${warnCount > 0 ? `，${warnCount} 处偏移/待核对` : ''}`
+        : `真实页码核对（共 ${totalPdfPages} 页）：${okCount}/${rowDetails.length} 全部一致`;
+      tableItem.detail = tableItem.detail ? `${tableItem.detail}；${pageSummaryText}` : pageSummaryText;
+      if (errCount > 0) {
+        tableItem.status = 'error';
+      } else if (warnCount > 0 && tableItem.status === 'pass') {
+        tableItem.status = 'warning';
+      }
+    }
+  }
+
+  return {
+    enabled: true,
+    available: true,
+    totalPdfPages,
+    pageOffset,
+    checkedRows,
+    matchedRows,
+    mismatchRows,
+    driftRows,
+    outOfRangeRows,
+    missingRows,
+    notice: checkedRows === 0
+      ? `已完成 PDF 排版（共 ${totalPdfPages} 页），文档中未检测到带页码列的评分索引表或偏离表。`
+      : undefined,
   };
 }
 
@@ -1349,18 +2205,112 @@ export async function validateResponseDocx(input: {
   filename: string;
   spec: TenderSpecJson;
   useAi?: boolean;
+  checkPages?: boolean;
   env?: TenderEnv;
   signal?: AbortSignal;
+  pdfPagesOverride?: PdfPageText[];
+  onProgress?: (event: ValidationProgressEvent) => void;
 }): Promise<DocxValidationReport> {
+  const reportProgress = (percent: number, stage: string, detail: string) => {
+    if (!input.signal?.aborted) {
+      input.onProgress?.({ percent, stage, detail });
+    }
+  };
+
+  reportProgress(18, '解析文档结构', '正在读取段落、页眉页脚与表格 XML…');
   const doc = await parseDocxStructure(input.docxBytes);
+  if (input.signal?.aborted) {
+    throw new Error('已停止操作');
+  }
+
+  reportProgress(34, '文字与一致性校验', '检查占位符、关键信息一致性与废标/实质性要求覆盖…');
   const textChecks = runTextChecks(doc, input.spec);
+  if (input.signal?.aborted) {
+    throw new Error('已停止操作');
+  }
+
+  reportProgress(48, '评分点与表格结构校验', '逐条核对评分矩阵覆盖度与必附表格填报质量…');
   const scoringChecks = runScoringChecks(doc, input.spec);
   const tableResult = runTableChecks(doc, input.spec);
 
+  let pageCheck: PageCheckSummary | undefined;
+  const shouldCheckPages = input.checkPages === true;
+  if (shouldCheckPages && !input.signal?.aborted) {
+    const hasIndexWithPageCol = Array.from(tableResult.tableByItemId.entries()).some(([itemId, table]) => {
+      const item = tableResult.items.find((entry) => entry.id === itemId);
+      if (!item) {
+        return false;
+      }
+      return getPageCheckColumns(table, item.tableType).eligible;
+    });
+
+    if (!hasIndexWithPageCol && !input.pdfPagesOverride) {
+      pageCheck = {
+        enabled: true,
+        available: true,
+        totalPdfPages: 0,
+        pageOffset: 0,
+        checkedRows: 0,
+        matchedRows: 0,
+        mismatchRows: 0,
+        driftRows: 0,
+        outOfRangeRows: 0,
+        missingRows: 0,
+        notice: '当前文档未检测到带「页码/页次」列的评分索引表或偏离表，已跳过 PDF 排版转页。',
+      };
+    } else {
+      try {
+        let pdfPages: PdfPageText[];
+        if (input.pdfPagesOverride) {
+          pdfPages = input.pdfPagesOverride;
+        } else {
+          reportProgress(60, '排版转 PDF 计算真实页码', '正在调用 LibreOffice 渲染当前文档分页，请稍候…');
+          const sofficeBin = input.env?.step7.sofficeBin || 'soffice';
+          const timeoutMs = Math.min(input.env?.step7.timeoutMs ?? 120_000, 180_000);
+          pdfPages = await convertDocxBytesToPdfPages(input.docxBytes, sofficeBin, timeoutMs, input.signal);
+        }
+        if (input.signal?.aborted) {
+          throw new Error('已停止操作');
+        }
+        reportProgress(76, '核对评分表与偏离表页码', `已读取 ${pdfPages.length} 页真实排版，正在逐行比对表填页码与正文位置…`);
+        pageCheck = verifyScoringIndexTablePages(
+          tableResult.items,
+          tableResult.tableByItemId,
+          scoringChecks,
+          input.spec,
+          pdfPages,
+        );
+      } catch (error) {
+        if (input.signal?.aborted) {
+          throw error;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        const hint = /ENOENT|not found|无法找到/i.test(message)
+          ? '未检测到本机 LibreOffice（soffice），请在环境配置 SOFFICE_BIN 或安装 LibreOffice 后启用真实页码核对。'
+          : `PDF 排版转换失败：${message}`;
+        pageCheck = {
+          enabled: true,
+          available: false,
+          totalPdfPages: 0,
+          pageOffset: 0,
+          checkedRows: 0,
+          matchedRows: 0,
+          mismatchRows: 0,
+          outOfRangeRows: 0,
+          missingRows: 0,
+          notice: hint,
+        };
+      }
+    }
+  }
+
   let usedAi = false;
   if (input.useAi === true && input.env && !input.signal?.aborted) {
+    reportProgress(86, 'AI 语义复核', '正在调用大模型复核未命中的评分点…');
     usedAi = await refineScoringWithAi(doc, scoringChecks, input.env, input.signal);
   }
+
+  reportProgress(96, '汇总校验报告', '正在整理文字、评分点、表格与页码核对结果…');
 
   const allStatuses: ValidationStatus[] = [
     ...textChecks.map((item) => item.status),
@@ -1375,6 +2325,7 @@ export async function validateResponseDocx(input: {
     checkedAt: new Date().toISOString(),
     filename: input.filename,
     usedAi,
+    ...(pageCheck ? { pageCheck } : {}),
     summary: {
       passed: errorCount === 0,
       errorCount,

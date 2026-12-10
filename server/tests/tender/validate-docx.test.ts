@@ -8,7 +8,14 @@ import {
   EMPTY_SCORING_MATRIX,
   type TenderSpecJson,
 } from '../../tender/types';
-import { parseChineseAmount, parseDocxStructure, validateResponseDocx } from '../../tender/validate-docx';
+import {
+  extractTechTokens,
+  parseChineseAmount,
+  parseDocxStructure,
+  parsePageReferences,
+  validateResponseDocx,
+  type ValidationProgressEvent,
+} from '../../tender/validate-docx';
 
 function xmlEscape(text: string): string {
   return text
@@ -389,4 +396,257 @@ test('validateResponseDocx treats equivalent warranty periods (1年 vs 12个月)
   const consistency = report.textChecks.filter((item) => item.kind === 'consistency');
   assert.equal(consistency.length, 1);
   assert.equal(consistency[0]?.status, 'pass');
+});
+
+test('parsePageReferences extracts single pages, ranges, reversed ranges and ignores dates/sections/scores', () => {
+  assert.deepEqual(parsePageReferences('38').pages, [38]);
+  assert.deepEqual(parsePageReferences('P38').pages, [38]);
+  assert.deepEqual(parsePageReferences('第38页').pages, [38]);
+  assert.deepEqual(parsePageReferences('P12-P15').pages, [12, 13, 14, 15]);
+  assert.deepEqual(parsePageReferences('第10页、12~14页').pages, [10, 12, 13, 14]);
+  assert.equal(parsePageReferences('42-38').invalidOrder, true);
+  // 忽略日期、章节号与分值
+  assert.deepEqual(parsePageReferences('详见3.2.1节（2026-03-01，15分）第25页').pages, [25]);
+});
+
+test('validateResponseDocx verifies scoring index table real page numbers and emits staged progress', async () => {
+  const spec = sampleSpec();
+  const docx = await makeDocx([
+    { type: 'p', text: '智慧校园算力平台采购项目（招标编号：ZB-2026-0088）', heading: true },
+    { type: 'p', text: '技术评分标准索引表', heading: true },
+    {
+      type: 'tbl',
+      rows: [
+        ['序号', '评分项', '响应摘要', '对应页码'],
+        ['1', '系统架构与高可用方案', '详见第3章双活架构与故障切换演练方案', 'P2'],
+        ['2', '高校算力项目业绩', '详见第4章合同及验收证明复印件', 'P4'],
+        ['3', '售后服务响应保障', '详见第5章7×24小时驻场维保方案', 'P2'],
+        ['4', '运维备品备件保障', '详见备品备件方案', 'P99'],
+        ['5', '质量保证体系认证', '详见ISO9001证书扫描件', '8-5'],
+      ],
+    },
+    { type: 'p', text: '第3章 系统架构与高可用方案：提供双活架构设计和故障切换演练方案。' },
+    { type: 'p', text: '第4章 高校算力项目业绩：附 2024 年 2 份高校算力集群合同及验收证明扫描件。' },
+    { type: 'p', text: '第5章 售后服务响应保障：7×24小时驻场维保承诺。' },
+  ]);
+
+  // 模拟 PDF 排版结果：第 1 页为封面（无页脚页码），第 2 页为评分索引表（页脚 1），正文分布在页脚 2..8（偏移 1 页）
+  const pdfPages = [
+    { pdfPage: 1, printedPage: null, text: '投标文件 智慧校园算力平台采购项目 封面' },
+    {
+      pdfPage: 2,
+      printedPage: 1,
+      text: '技术评分标准索引表 序号 评分项 响应摘要 对应页码 1 系统架构与高可用方案 P2 2 高校算力项目业绩 P4 3 售后服务响应保障 P2 4 运维备品备件保障 P99 5 质量保证体系认证 8-5',
+    },
+    {
+      pdfPage: 3,
+      printedPage: 2,
+      text: '第3章 系统架构与高可用方案 提供双活架构设计与故障切换演练方案，满足全部业务连续性要求。',
+    },
+    {
+      pdfPage: 4,
+      printedPage: 3,
+      text: '第4章 高校算力项目业绩 2024 年 2 份高校算力集群建设合同及验收证明复印件附后。',
+    },
+    {
+      pdfPage: 5,
+      printedPage: 4,
+      text: '其他项目背景与建设目标介绍。',
+    },
+    {
+      pdfPage: 6,
+      printedPage: 5,
+      text: '其他系统拓扑与机房环境说明。',
+    },
+    {
+      pdfPage: 7,
+      printedPage: 6,
+      text: '第5章 售后服务响应保障 提供7×24小时驻场维保及备品备件保障方案。',
+    },
+  ];
+
+  const events: ValidationProgressEvent[] = [];
+  const report = await validateResponseDocx({
+    docxBytes: docx,
+    filename: '页码测试应答书.docx',
+    spec,
+    useAi: false,
+    checkPages: true,
+    pdfPagesOverride: pdfPages,
+    onProgress: (ev) => events.push(ev),
+  });
+
+  // 进度回调必须触发且递增
+  assert.ok(events.length >= 4);
+  for (let i = 1; i < events.length; i += 1) {
+    assert.ok((events[i]?.percent ?? 0) >= (events[i - 1]?.percent ?? 0));
+  }
+
+  // 页码核对汇总
+  assert.ok(report.pageCheck);
+  assert.equal(report.pageCheck.available, true);
+  assert.equal(report.pageCheck.totalPdfPages, 7);
+  assert.equal(report.pageCheck.pageOffset, 1);
+  assert.equal(report.pageCheck.checkedRows, 5);
+  assert.equal(report.pageCheck.matchedRows, 1);
+  assert.equal(report.pageCheck.driftRows, 1);
+  assert.equal(report.pageCheck.mismatchRows, 1);
+  assert.equal(report.pageCheck.outOfRangeRows, 2);
+
+  // 表格逐行明细
+  const scoreTable = report.tableChecks.find((t) => t.id === 'TBL-002');
+  assert.ok(scoreTable?.pageChecks);
+  assert.equal(scoreTable.status, 'error');
+  const row1 = scoreTable.pageChecks.find((r) => r.rowIndex === 1);
+  const row2 = scoreTable.pageChecks.find((r) => r.rowIndex === 2);
+  const row3 = scoreTable.pageChecks.find((r) => r.rowIndex === 3);
+  const row4 = scoreTable.pageChecks.find((r) => r.rowIndex === 4);
+  const row5 = scoreTable.pageChecks.find((r) => r.rowIndex === 5);
+
+  assert.equal(row1?.status, 'pass');
+  // Row 2 填 P4，对应 PDF 物理页 4（正文页脚第 3 页），精准识别封面偏移提醒
+  assert.equal(row2?.status, 'warning');
+  assert.deepEqual(row2?.actualPages, [3]);
+  assert.ok(row2?.reason.includes('偏移'));
+  // Row 3 填 P2，实际内容在正文第 6 页（相差 4 页），判定为页码不符错误
+  assert.equal(row3?.status, 'error');
+  assert.deepEqual(row3?.actualPages, [6]);
+  assert.ok(row3?.reason.includes('页码不符'));
+  // Row 4 超出总页数，Row 5 起止页倒置
+  assert.equal(row4?.status, 'error');
+  assert.ok(row4?.reason.includes('超出文档总页数'));
+  assert.equal(row5?.status, 'error');
+  assert.ok(row5?.reason.includes('倒置'));
+
+  // 联动更新到评分点校验
+  const sc2 = report.scoringChecks.find((s) => s.itemId === 'SCORE-002');
+  assert.equal(sc2?.scoringTablePageOk, false);
+  assert.equal(sc2?.status, 'warning');
+});
+
+test('parseDocxStructure handles gridSpan, vMerge, title banner rows and multi-row headers accurately', async () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:tcPr><w:gridSpan w:val="5"/></w:tcPr><w:p><w:r><w:t>附表二：技术规格偏离表</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>大类</w:t></w:r></w:p></w:tc>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>招标要求</w:t></w:r></w:p></w:tc>
+        <w:tc><w:tcPr><w:gridSpan w:val="3"/></w:tcPr><w:p><w:r><w:t>投标人响应</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>响应内容</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>偏离情况</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>证明材料页码</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>网络交换机</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>端口速率 ≥10Gbps，防护等级 IP65</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>型号 S5735-L48T4S，支持10Gbps与IP65</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>无偏离</w:t></w:r></w:p></w:tc>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>P3</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>符合 GB/T 22239 等保三级要求</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>通过 GB/T 22239 测评</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>无偏离</w:t></w:r></w:p></w:tc>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>`;
+  const zip = new JSZip();
+  zip.file('word/document.xml', xml);
+  const docxBytes = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const parsed = await parseDocxStructure(docxBytes);
+  assert.equal(parsed.tables.length, 1);
+  const tbl = parsed.tables[0]!;
+  assert.equal(tbl.titleHint, '附表二：技术规格偏离表');
+  assert.deepEqual(tbl.headers, ['大类', '招标要求', '投标人响应-响应内容', '投标人响应-偏离情况', '投标人响应-证明材料页码']);
+  assert.equal(tbl.rows.length, 2);
+  // 纵向合并单元格自动继承，且不计为空单元格
+  assert.equal(tbl.rows[1]?.[0], '网络交换机');
+  assert.equal(tbl.rows[1]?.[4], 'P3');
+  assert.equal(tbl.emptyCellCount, 0);
+});
+
+test('validateResponseDocx verifies deviation table page numbers with tech tokens, N/A skipping and ±1-2 page drift alerts', async () => {
+  const tokens = extractTechTokens('需符合 GB/T 22239 与 ISO 9001，设备型号 S5735-L48T4S，速率 ≥10Gbps，防护 IP65，可用性 99.99%');
+  assert.ok(tokens.includes('gb/t22239'));
+  assert.ok(tokens.includes('iso9001'));
+  assert.ok(tokens.includes('s5735-l48t4s'));
+  assert.ok(tokens.includes('10gbps'));
+  assert.ok(tokens.includes('ip65'));
+  assert.ok(tokens.includes('99.99%'));
+
+  const spec = sampleSpec();
+  const docx = await makeDocx([
+    { type: 'p', text: '技术规格偏离表', heading: true },
+    {
+      type: 'tbl',
+      rows: [
+        ['序号', '招标要求', '投标响应', '偏离情况', '证明材料页码'],
+        ['1', '防护等级 ≥IP65，端口 ≥10Gbps', '型号 S5735-L48T4S，满足 IP65 与 10Gbps', '无偏离', 'P3'],
+        ['2', '满足 GB/T 22239 等保要求', '提供 GB/T 22239 测评报告', '无偏离', 'P5'],
+        ['3', '可用性 ≥99.99%', '承诺 99.99% 高可用架构', '无偏离', 'P2'],
+        ['4', '交货时附带中文操作手册', '完全响应，随货附带中文手册', '无偏离', '不涉及'],
+        ['5', '提供原厂质保承诺函', '完全响应', '无偏离', ''],
+      ],
+    },
+  ]);
+
+  const pdfPages = [
+    {
+      pdfPage: 1,
+      printedPage: 1,
+      text: '技术规格偏离表 序号 招标要求 投标响应 偏离情况 证明材料页码 1 IP65 10Gbps S5735-L48T4S P3 2 GB/T 22239 P5 3 99.99% P2 4 不涉及',
+    },
+    { pdfPage: 2, printedPage: 2, text: '商务资质与企业简介目录页。' },
+    { pdfPage: 3, printedPage: 3, text: '核心交换机 S5735-L48T4S 产品彩页：整机支持 10Gbps 上行光口，外壳防护等级达到 IP65。' },
+    { pdfPage: 4, printedPage: 4, text: '安全合规证明：本平台已通过国家标准 GB/T 22239 三级等保测评，附报告摘要。' },
+    { pdfPage: 5, printedPage: 5, text: '项目实施进度计划表。' },
+    { pdfPage: 6, printedPage: 6, text: '系统高可用测试说明：集群实测可用性达到 99.99%，满足金融级容灾标准。' },
+  ];
+
+  const report = await validateResponseDocx({
+    docxBytes: docx,
+    filename: '偏离表页码测试.docx',
+    spec,
+    useAi: false,
+    checkPages: true,
+    pdfPagesOverride: pdfPages,
+  });
+
+  const devTable = report.tableChecks.find((t) => t.id === 'TBL-001');
+  assert.ok(devTable?.pageChecks);
+  // Row 4（不涉及）和 Row 5（无证明材料关键词的空白页码）被智能跳过，共核对 3 行
+  assert.equal(devTable.pageChecks.length, 3);
+  assert.equal(report.pageCheck?.checkedRows, 3);
+  assert.equal(report.pageCheck?.matchedRows, 1);
+  assert.equal(report.pageCheck?.driftRows, 1);
+  assert.equal(report.pageCheck?.mismatchRows, 1);
+
+  const r1 = devTable.pageChecks.find((r) => r.rowIndex === 1);
+  const r2 = devTable.pageChecks.find((r) => r.rowIndex === 2);
+  const r3 = devTable.pageChecks.find((r) => r.rowIndex === 3);
+
+  // Row 1：精确命中第 3 页（IP65 + 10Gbps + S5735-L48T4S）
+  assert.equal(r1?.status, 'pass');
+  // Row 2：表填 P5，实际在 P4（相差 1 页）→ 判定为疑似排版差异偏移（warning）
+  assert.equal(r2?.status, 'warning');
+  assert.deepEqual(r2?.actualPages, [4]);
+  assert.ok(r2?.reason.includes('疑似排版差异偏移 1 页'));
+  // Row 3：表填 P2，实际在 P6（相差 4 页）→ 判定为真正页码不符（error）
+  assert.equal(r3?.status, 'error');
+  assert.deepEqual(r3?.actualPages, [6]);
+  assert.ok(r3?.reason.includes('页码不符'));
 });

@@ -34,6 +34,7 @@ import {
   type TenderParseStatus,
   type TenderRunProgress,
   type UploadedTemplateRecord,
+  type ValidationProgressEvent,
 } from '../api/tender';
 import { toErrorMessage } from '../lib/errors';
 import {
@@ -116,8 +117,11 @@ const hasCapturedText = computed(() => Boolean(capturedSelection.value && !captu
 
 // 三维文档校验状态
 const validating = ref(false);
+const validateCheckPages = ref(true);
 const validateUseAi = ref(false);
+const validateProgress = ref<ValidationProgressEvent | null>(null);
 const validationReport = ref<DocxValidationReport | null>(null);
+const expandedPageTables = ref<Record<string, boolean>>({});
 
 // 提取清单人工修正、勾选、删补状态
 const savingSpec = ref(false);
@@ -979,6 +983,11 @@ async function runDocumentValidation(): Promise<void> {
   const controller = new AbortController();
   validateAbort = controller;
   validating.value = true;
+  validateProgress.value = {
+    percent: 8,
+    stage: '读取当前文档',
+    detail: '正在从左侧编辑器导出最新 .docx 内容…',
+  };
   errorMessage.value = null;
   try {
     let liveBlob: Blob | null = null;
@@ -992,15 +1001,27 @@ async function runDocumentValidation(): Promise<void> {
     if (controller.signal.aborted) {
       return;
     }
+    validateProgress.value = {
+      percent: 14,
+      stage: '提交校验任务',
+      detail: '正在发送文档到后端执行校验…',
+    };
     const report = await validateBidDocx(current, liveBlob, filename, {
       useAi: validateUseAi.value,
+      checkPages: validateCheckPages.value,
       templateId: activeTemplateId.value ?? templates.value[0]?.templateId,
       signal: controller.signal,
+      onProgress: (event) => {
+        if (validateAbort === controller && !controller.signal.aborted) {
+          validateProgress.value = event;
+        }
+      },
     });
     if (controller.signal.aborted) {
       return;
     }
     validationReport.value = report;
+    expandedPageTables.value = {};
     activeTab.value = 'validate';
     if (report.summary.errorCount > 0) {
       showToast(`校验完成：发现 ${report.summary.errorCount} 项错误，${report.summary.warningCount} 项提醒。`);
@@ -1018,6 +1039,7 @@ async function runDocumentValidation(): Promise<void> {
     if (validateAbort === controller) {
       validateAbort = null;
       validating.value = false;
+      validateProgress.value = null;
     }
   }
 }
@@ -1029,7 +1051,22 @@ function stopDocumentValidation(): void {
   validateAbort.abort();
   validateAbort = null;
   validating.value = false;
+  validateProgress.value = null;
   showToast('已停止文档校验。');
+}
+
+function togglePageChecksExpand(tableId: string): void {
+  expandedPageTables.value[tableId] = !expandedPageTables.value[tableId];
+}
+
+function pageCheckStatusLabel(status: string): string {
+  if (status === 'pass') {
+    return '页码一致';
+  }
+  if (status === 'error') {
+    return '页码不符';
+  }
+  return '待核对';
 }
 
 async function locateFinding(hint?: string): Promise<void> {
@@ -1958,7 +1995,11 @@ onBeforeUnmount(() => {
           实时读取左侧编辑器当前文档（<strong>{{ activeDocumentTitle }}</strong>），对照招标书清单执行<strong>文字校验、评分点校验、表格项校验</strong>。
         </p>
         <label class="wb-checkbox">
-          <input v-model="validateUseAi" type="checkbox" />
+          <input v-model="validateCheckPages" type="checkbox" :disabled="validating" />
+          <span>核对评分表/偏离表真实页码（转 PDF 排版校验正文页码）</span>
+        </label>
+        <label class="wb-checkbox">
+          <input v-model="validateUseAi" type="checkbox" :disabled="validating" />
           <span>启用 AI 语义复核未命中的评分点（耗时稍长）</span>
         </label>
         <div class="wb-action-bar">
@@ -1968,7 +2009,7 @@ onBeforeUnmount(() => {
             :disabled="validating || !tenderId"
             @click="runDocumentValidation"
           >
-            {{ validating ? (validateUseAi ? 'AI 复核校验中…' : '校验中…') : '立即校验当前文档' }}
+            {{ validating ? '正在校验中…' : '立即校验当前文档' }}
           </button>
           <button
             v-if="validating"
@@ -1979,8 +2020,23 @@ onBeforeUnmount(() => {
             ■ 停止
           </button>
         </div>
-        <div v-if="validating" class="run-meter is-indeterminate" role="progressbar" aria-valuetext="校验中">
-          <span class="run-meter-fill" />
+        <div
+          v-if="validating && validateProgress"
+          class="wb-progress-box"
+          role="progressbar"
+          :aria-valuenow="validateProgress.percent"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuetext="`${validateProgress.stage} ${validateProgress.percent}%`"
+        >
+          <div class="wb-progress-head">
+            <strong class="wb-progress-stage">{{ validateProgress.stage }}</strong>
+            <span class="wb-progress-pct">{{ validateProgress.percent }}%</span>
+          </div>
+          <div class="wb-progress-track">
+            <span class="wb-progress-fill" :style="{ width: `${Math.max(6, Math.min(100, validateProgress.percent))}%` }" />
+          </div>
+          <p v-if="validateProgress.detail" class="wb-progress-detail">{{ validateProgress.detail }}</p>
         </div>
       </article>
 
@@ -2003,6 +2059,34 @@ onBeforeUnmount(() => {
             <strong>{{ validationReport.summary.scoringCovered }}/{{ validationReport.summary.scoringTotal }}</strong>
             <span>评分覆盖</span>
           </div>
+        </div>
+
+        <!-- 真实页码核对总览条 -->
+        <div
+          v-if="validationReport.pageCheck"
+          :class="[
+            'wb-pagecheck-banner',
+            !validationReport.pageCheck.available
+              ? 'is-warn'
+              : (validationReport.pageCheck.mismatchRows + validationReport.pageCheck.outOfRangeRows > 0
+                ? 'is-error'
+                : ((validationReport.pageCheck.driftRows ?? 0) + validationReport.pageCheck.missingRows > 0 ? 'is-warn' : 'is-pass')),
+          ]"
+        >
+          <template v-if="!validationReport.pageCheck.available">
+            <strong>真实页码核对未运行：</strong>{{ validationReport.pageCheck.notice }}
+          </template>
+          <template v-else-if="validationReport.pageCheck.checkedRows > 0">
+            <strong>评分表/偏离表真实页码核对（PDF 共 {{ validationReport.pageCheck.totalPdfPages }} 页<template v-if="validationReport.pageCheck.pageOffset > 0">，正文偏移 {{ validationReport.pageCheck.pageOffset }} 页</template>）：</strong>
+            一致 {{ validationReport.pageCheck.matchedRows }}/{{ validationReport.pageCheck.checkedRows }}
+            <template v-if="validationReport.pageCheck.mismatchRows > 0"> · 页码不符 {{ validationReport.pageCheck.mismatchRows }}</template>
+            <template v-if="(validationReport.pageCheck.driftRows ?? 0) > 0"> · 疑似偏移 {{ validationReport.pageCheck.driftRows }}</template>
+            <template v-if="validationReport.pageCheck.outOfRangeRows > 0"> · 越界/倒置 {{ validationReport.pageCheck.outOfRangeRows }}</template>
+            <template v-if="validationReport.pageCheck.missingRows > 0"> · 未填 {{ validationReport.pageCheck.missingRows }}</template>
+          </template>
+          <template v-else>
+            {{ validationReport.pageCheck.notice }}
+          </template>
         </div>
 
         <!-- 三大校验子维度切换 -->
@@ -2073,8 +2157,11 @@ onBeforeUnmount(() => {
               </div>
               <div class="wb-item-meta">
                 <span class="wb-pill is-neutral">{{ dimensionLabel(item.dimension) }}</span>
-                <span class="wb-pill" :class="item.inScoringTable ? 'is-pass' : 'is-neutral'">
-                  {{ item.inScoringTable ? (item.scoringTablePageOk ? '已入评分表' : '评分表页码待填') : '未入评分表' }}
+                <span
+                  class="wb-pill"
+                  :class="item.inScoringTable ? (item.scoringTablePageOk ? 'is-pass' : 'is-warning') : 'is-neutral'"
+                >
+                  {{ item.inScoringTable ? (item.scoringTablePageOk ? '已入评分表' : '评分表页码异常/待填') : '未入评分表' }}
                 </span>
               </div>
               <p v-if="item.criteria" class="wb-subtext">细则：{{ item.criteria }}</p>
@@ -2111,6 +2198,53 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <p class="wb-subtext">{{ item.detail }}</p>
+              <!-- 评分索引表逐行页码核对明细 -->
+              <div v-if="item.pageChecks && item.pageChecks.length > 0" class="wb-pagecheck-list">
+                <div class="wb-pagecheck-head">
+                  <strong>逐行页码核对（{{ item.pageChecks.length }} 行）</strong>
+                  <button
+                    v-if="item.pageChecks.some((pc) => pc.status === 'pass')"
+                    type="button"
+                    class="wb-source-toggle"
+                    @click="togglePageChecksExpand(item.id)"
+                  >
+                    {{ expandedPageTables[item.id] ? '仅看异常行 ▴' : '展开全部明细 ▾' }}
+                  </button>
+                </div>
+                <ul class="wb-pagecheck-rows">
+                  <li
+                    v-for="pc in (expandedPageTables[item.id] ? item.pageChecks : item.pageChecks.filter((row) => row.status !== 'pass'))"
+                    :key="`${item.id}-row-${pc.rowIndex}`"
+                    class="wb-pagecheck-row"
+                  >
+                    <div class="wb-pagecheck-row-top">
+                      <span :class="['wb-pill', `is-${pc.status}`]">{{ pageCheckStatusLabel(pc.status) }}</span>
+                      <span class="wb-pagecheck-label">第 {{ pc.rowIndex }} 行 · {{ pc.rowLabel }}</span>
+                      <button
+                        v-if="pc.locateHint && canEditActiveDoc"
+                        type="button"
+                        class="wb-link"
+                        @click="locateFinding(pc.locateHint)"
+                      >
+                        定位
+                      </button>
+                    </div>
+                    <p class="wb-subtext">
+                      表填：<strong>{{ pc.claimedText }}</strong>
+                      <template v-if="pc.status !== 'pass' && pc.actualPages.length > 0">
+                        → 实际建议：<strong>第 {{ pc.actualPages.join('、') }} 页</strong>
+                      </template>
+                      · {{ pc.reason }}
+                    </p>
+                  </li>
+                </ul>
+                <p
+                  v-if="!expandedPageTables[item.id] && item.pageChecks.every((row) => row.status === 'pass')"
+                  class="wb-subtext"
+                >
+                  全部 {{ item.pageChecks.length }} 行页码与正文实际排版一致。
+                </p>
+              </div>
             </li>
           </ul>
         </template>

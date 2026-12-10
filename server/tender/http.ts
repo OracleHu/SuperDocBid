@@ -1638,7 +1638,7 @@ export function createTenderRouter(): Router {
     }
   });
 
-  /** 三维文档校验：对当前编辑器导出的实时 .docx 执行文字、评分点、表格项校验。 */
+  /** 三维文档校验：对当前编辑器导出的实时 .docx 执行文字、评分点、表格项及评分索引表真实页码校验。 */
   router.post('/:tenderId/validate', upload.single('file'), async (request, response) => {
     const controller = new AbortController();
     request.on('close', () => {
@@ -1646,6 +1646,17 @@ export function createTenderRouter(): Router {
         controller.abort();
       }
     });
+    const wantStream =
+      request.body?.stream === 'true'
+      || request.body?.stream === true
+      || String(request.headers.accept ?? '').includes('application/x-ndjson');
+    let streamStarted = false;
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!streamStarted || controller.signal.aborted || response.writableEnded) {
+        return;
+      }
+      response.write(`${JSON.stringify(payload)}\n`);
+    };
     try {
       const runtime = getTenderRuntime();
       const tenderId = String(request.params.tenderId ?? '');
@@ -1654,6 +1665,7 @@ export function createTenderRouter(): Router {
         throw new TenderHttpError('招标项目不存在。', 404, 'TENDER_NOT_FOUND');
       }
       const useAi = request.body?.useAi === 'true' || request.body?.useAi === true;
+      const checkPages = request.body?.checkPages === 'true' || request.body?.checkPages === true;
       let docxBytes: Buffer;
       let filename: string;
       if (request.file) {
@@ -1671,21 +1683,49 @@ export function createTenderRouter(): Router {
         docxBytes = await runtime.storage.getObject(tpl.objectKey);
         filename = tpl.filename;
       }
+
+      if (wantStream) {
+        response.status(200);
+        response.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        response.setHeader('Cache-Control', 'no-cache, no-transform');
+        response.setHeader('X-Accel-Buffering', 'no');
+        response.flushHeaders();
+        streamStarted = true;
+      }
+
       const report = await validateResponseDocx({
         docxBytes,
         filename,
         spec: project.tenderSpecJson,
         useAi,
+        checkPages,
         env: runtime.env,
         signal: controller.signal,
+        onProgress: wantStream
+          ? (event) => {
+              writeEvent({ type: 'progress', ...event });
+            }
+          : undefined,
       });
       if (controller.signal.aborted || response.writableEnded) {
         return;
       }
       await runtime.projects.saveLastValidation(tenderId, report).catch(() => undefined);
-      response.json(report);
+      if (streamStarted) {
+        writeEvent({ type: 'progress', percent: 100, stage: '校验完成', detail: '已生成最新校验报告' });
+        writeEvent({ type: 'result', report });
+        response.end();
+      } else {
+        response.json(report);
+      }
     } catch (error) {
       if (controller.signal.aborted || response.writableEnded) {
+        return;
+      }
+      if (streamStarted) {
+        const message = error instanceof Error ? error.message : '文档校验失败。';
+        writeEvent({ type: 'error', message });
+        response.end();
         return;
       }
       sendError(response, error);
