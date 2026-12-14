@@ -2126,6 +2126,118 @@ function abortPromise(signal?: AbortSignal): Promise<never> {
   });
 }
 
+/** 按待复核评分项的关键词从全文（包括后半本章节与表格）精准抽取最相关片段，既防超窗又避免只截前 12000 字导致漏判。 */
+export function buildAiReviewExcerpt(
+  doc: ParsedDocxStructure,
+  targets: ScoringValidationItem[],
+  maxChars = 10_000,
+): string {
+  type BlockEntry = { key: string; text: string; lower: string; compact: string; paraIndex?: number };
+  const blocks: BlockEntry[] = [];
+  for (const para of doc.paragraphs) {
+    if (para.text.trim() === '') {
+      continue;
+    }
+    blocks.push({
+      key: `p:${para.index}`,
+      text: para.text,
+      lower: para.text.toLowerCase(),
+      compact: normalizeForTechMatch(para.text),
+      paraIndex: para.index,
+    });
+  }
+  for (const table of doc.tables) {
+    table.rows.forEach((row, rowIdx) => {
+      const joined = `${table.titleHint ? `[${table.titleHint}] ` : ''}${row.join(' | ')}`.trim();
+      if (joined !== '') {
+        blocks.push({
+          key: `t:${table.index}:${rowIdx}`,
+          text: joined,
+          lower: joined.toLowerCase(),
+          compact: normalizeForTechMatch(joined),
+        });
+      }
+    });
+  }
+
+  const paraByIndex = new Map(doc.paragraphs.map((p) => [p.index, p.text]));
+  const selectedChunks: string[] = [];
+  const usedKeys = new Set<string>();
+  let usedChars = 0;
+
+  const perTargetBudget = Math.max(450, Math.min(1_000, Math.floor(maxChars / Math.max(1, targets.length))));
+
+  for (const target of targets) {
+    if (usedChars >= maxChars) {
+      break;
+    }
+    const keywords = extractKeywords(`${target.item} ${target.criteria}`);
+    const techTokens = extractTechTokens(`${target.item} ${target.criteria}`);
+    if (keywords.length === 0 && techTokens.length === 0) {
+      continue;
+    }
+    const scored = blocks
+      .map((block) => {
+        const kwHits = keywords.filter((kw) => block.lower.includes(kw)).length;
+        const techHits = techTokens.filter((tk) => block.compact.includes(tk)).length;
+        const score = (keywords.length > 0 ? kwHits / keywords.length : 0) + techHits * 0.5;
+        return { block, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    const itemLines: string[] = [];
+    let itemChars = 0;
+    for (const entry of scored.slice(0, 3)) {
+      if (usedKeys.has(entry.block.key)) {
+        continue;
+      }
+      const snippetParts: string[] = [];
+      if (entry.block.paraIndex !== undefined) {
+        const prev = paraByIndex.get(entry.block.paraIndex - 1);
+        const next = paraByIndex.get(entry.block.paraIndex + 1);
+        if (prev && !usedKeys.has(`p:${entry.block.paraIndex - 1}`)) {
+          snippetParts.push(prev.slice(0, 140));
+        }
+        snippetParts.push(entry.block.text.slice(0, 360));
+        if (next && !usedKeys.has(`p:${entry.block.paraIndex + 1}`)) {
+          snippetParts.push(next.slice(0, 140));
+        }
+      } else {
+        snippetParts.push(entry.block.text.slice(0, 360));
+      }
+      const merged = snippetParts.join(' ');
+      if (itemChars + merged.length > perTargetBudget && itemLines.length > 0) {
+        break;
+      }
+      usedKeys.add(entry.block.key);
+      itemLines.push(merged);
+      itemChars += merged.length;
+    }
+
+    if (itemLines.length > 0) {
+      const section = `【与「${target.item.slice(0, 30)}」相关片段】\n${itemLines.join('\n')}`;
+      const remaining = maxChars - usedChars;
+      if (remaining <= 60) {
+        break;
+      }
+      const clipped = section.slice(0, remaining);
+      selectedChunks.push(clipped);
+      usedChars += clipped.length;
+    }
+  }
+
+  // 若定向命中片段较少，补充文档开篇摘要作为兜底上下文
+  if (usedChars < maxChars * 0.45 && doc.fullText.trim() !== '') {
+    const remaining = Math.min(3_000, maxChars - usedChars);
+    if (remaining > 100) {
+      selectedChunks.push(`【文档开篇节选】\n${doc.fullText.slice(0, remaining)}`);
+    }
+  }
+
+  return selectedChunks.join('\n\n').slice(0, maxChars);
+}
+
 async function refineScoringWithAi(
   doc: ParsedDocxStructure,
   scoringChecks: ScoringValidationItem[],
@@ -2139,15 +2251,18 @@ async function refineScoringWithAi(
   if (targets.length === 0) {
     return false;
   }
-  const headings = doc.paragraphs.filter((p) => p.isHeading).map((p) => p.text).slice(0, 60);
-  const excerpt = doc.fullText.slice(0, 12_000);
+  const headings = doc.paragraphs
+    .filter((p) => p.isHeading)
+    .map((p) => p.text.slice(0, 60))
+    .slice(0, 60);
+  const excerpt = buildAiReviewExcerpt(doc, targets, 10_000);
   const prompt = [
-    '你是投标文件质量审核专家。请根据应答书目录和正文节选，复核下列评分项是否已在应答书中实质响应。',
+    '你是投标文件质量审核专家。请根据应答书目录和按评分项检索出的全文相关片段，复核下列评分项是否已在应答书中实质响应。',
     '只返回 JSON：{"items":[{"itemId":"","status":"pass|warning|error","detail":"简短核对结论与修改建议"}]}',
     'status 规则：pass=已有明确且充分的响应；warning=有提及但缺少指标、方案细节或证明材料；error=未找到对应响应。',
     `应答书标题大纲：${JSON.stringify(headings)}`,
-    `待复核评分项：${JSON.stringify(targets.map((t) => ({ itemId: t.itemId, item: t.item, maxScore: t.maxScore, criteria: t.criteria })))}`,
-    `应答书正文节选：\n${excerpt}`,
+    `待复核评分项：${JSON.stringify(targets.map((t) => ({ itemId: t.itemId, item: t.item.slice(0, 60), maxScore: t.maxScore, criteria: t.criteria.slice(0, 240) })))}`,
+    `应答书相关片段（已覆盖全文检索）：\n${excerpt}`,
   ].join('\n\n');
 
   let timer: ReturnType<typeof setTimeout> | undefined;

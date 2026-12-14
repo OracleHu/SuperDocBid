@@ -11,6 +11,7 @@ import type { TenderEnv } from './env';
 import type { TenderSectionIndexItem, TenderSpecJson, TenderSummary } from './types';
 
 const HEAD_CHARS = 12_000;
+const SKELETON_CHARS = 6_000;
 const CLAUSE_CHARS = 8_000;
 const CLAUSE_PATTERN = /废标|否决|无效投标|★|▲|实质性响应/;
 const TABLE_PATTERN = /\|---|<table[\s>]/i;
@@ -317,14 +318,16 @@ function collectClauses(lines: string[]): string {
 export function buildExtractionView(markdown: string): string {
   const lines = linesOf(markdown);
   const headings = parseMarkdownHeadings(markdown);
-  const skeleton = headings
-    .map((heading, index) => {
-      const nextLine = headings[index + 1]?.line ?? lines.length + 1;
-      const chunk = lines.slice(heading.line - 1, Math.max(heading.line, nextLine - 1)).join('\n');
-      const tables = TABLE_PATTERN.test(chunk) ? '有表格' : '无表格';
-      return `${heading.line}: ${'#'.repeat(heading.level)} ${heading.title}（${tables}）`;
-    })
-    .join('\n');
+  const skeletonLines = headings.map((heading, index) => {
+    const nextLine = headings[index + 1]?.line ?? lines.length + 1;
+    const chunk = lines.slice(heading.line - 1, Math.max(heading.line, nextLine - 1)).join('\n');
+    const tables = TABLE_PATTERN.test(chunk) ? '有表格' : '无表格';
+    return `${heading.line}: ${'#'.repeat(heading.level)} ${heading.title}（${tables}）`;
+  });
+  let skeleton = skeletonLines.join('\n');
+  if (skeleton.length > SKELETON_CHARS) {
+    skeleton = `${skeleton.slice(0, SKELETON_CHARS)}\n…（后续标题已省略，避免超出模型上下文窗口）`;
+  }
 
   return [
     '【前置正文】',

@@ -79,6 +79,50 @@ export interface AssistDraftResult {
   notice?: string;
 }
 
+const MAX_INSTRUCTION_CHARS = 2_000;
+const MAX_CLAUSE_CHARS = 2_000;
+const MAX_SELECTED_CHARS = 4_000;
+const MAX_REF_ITEM_CHARS = 1_200;
+const MAX_REF_TOTAL_CHARS = 5_000;
+
+function clipWithFlag(text: string, limit: number): { value: string; clipped: boolean } {
+  if (text.length <= limit) {
+    return { value: text, clipped: false };
+  }
+  return { value: `${text.slice(0, limit)}…`, clipped: true };
+}
+
+function buildPromptReferences(
+  references: Array<{ datasetName: string; quote: string; score: number }>,
+): { text: string; clipped: boolean } {
+  if (references.length === 0) {
+    return { text: '企业知识库暂无直接命中材料。', clipped: false };
+  }
+  const lines: string[] = [];
+  let used = 0;
+  let clipped = false;
+  for (let i = 0; i < references.length; i += 1) {
+    const ref = references[i]!;
+    const remaining = MAX_REF_TOTAL_CHARS - used;
+    if (remaining <= 80) {
+      clipped = true;
+      break;
+    }
+    const itemBudget = Math.min(MAX_REF_ITEM_CHARS, remaining);
+    const quoteClip = clipWithFlag(ref.quote, itemBudget);
+    if (quoteClip.clipped) {
+      clipped = true;
+    }
+    const line = `[${i + 1}]（${ref.datasetName}）${quoteClip.value}`;
+    lines.push(line);
+    used += line.length;
+  }
+  return {
+    text: `企业知识库参考材料（优先引用其中事实）：\n${lines.join('\n')}`,
+    clipped,
+  };
+}
+
 export async function generateAssistDraft(
   input: {
     instruction: string;
@@ -94,10 +138,16 @@ export async function generateAssistDraft(
     complete?: (prompt: string) => Promise<string>;
   },
 ): Promise<AssistDraftResult> {
-  const instruction = input.instruction.trim();
-  const clauseText = input.clauseText?.trim() ?? '';
-  const selectedText = input.selectedText?.trim() ?? '';
-  const queryBasis = [clauseText, instruction, selectedText].filter((part) => part !== '').join(' ');
+  const rawInstruction = input.instruction.trim();
+  const rawClauseText = input.clauseText?.trim() ?? '';
+  const rawSelectedText = input.selectedText?.trim() ?? '';
+  const instructionClip = clipWithFlag(rawInstruction, MAX_INSTRUCTION_CHARS);
+  const clauseClip = clipWithFlag(rawClauseText, MAX_CLAUSE_CHARS);
+  const selectedClip = clipWithFlag(rawSelectedText, MAX_SELECTED_CHARS);
+  const instruction = instructionClip.value;
+  const clauseText = clauseClip.value;
+  const selectedText = selectedClip.value;
+  const queryBasis = [rawClauseText, rawInstruction, rawSelectedText.slice(0, 300)].filter((part) => part !== '').join(' ');
 
   let references: Array<{ datasetName: string; quote: string; score: number }> = [];
   if (input.useKnowledge !== false && queryBasis !== '') {
@@ -120,7 +170,7 @@ export async function generateAssistDraft(
     const fallbackLines = [
       clauseText ? `针对「${clauseText.slice(0, 60)}」的响应说明：` : '响应说明：',
       references.length > 0
-        ? references.map((ref, idx) => `${idx + 1}. ${ref.quote}`).join('\n')
+        ? references.map((ref, idx) => `${idx + 1}. ${ref.quote.slice(0, MAX_REF_ITEM_CHARS)}`).join('\n')
         : '我方完全响应上述招标要求，具体参数/证明材料见 [待人工补充：具体内容]。',
     ];
     return {
@@ -138,6 +188,8 @@ export async function generateAssistDraft(
       ].filter(Boolean)
     : [];
 
+  const promptRefs = buildPromptReferences(references);
+
   const promptParts = [
     '请撰写一段可直接插入投标应答书 Word 光标处的正式中文应答正文。',
     '要求：语言正式、客观、条理清晰；严禁编造企业资质编号、合同金额、证书编号或人员姓名；缺少真实数据时一律写作 [待人工补充：具体事项]。不要输出多余寒暄或 Markdown 代码块包裹。',
@@ -145,9 +197,7 @@ export async function generateAssistDraft(
     clauseText ? `对应招标条款/评分点：\n${clauseText}` : '',
     selectedText ? `编辑器当前选中内容：\n${selectedText}` : '',
     instruction ? `操作人要求：\n${instruction}` : '',
-    references.length > 0
-      ? `企业知识库参考材料（优先引用其中事实）：\n${references.map((ref, i) => `[${i + 1}]（${ref.datasetName}）${ref.quote}`).join('\n')}`
-      : '企业知识库暂无直接命中材料。',
+    promptRefs.text,
   ].filter(Boolean);
 
   const rawPrompt = promptParts.join('\n\n');
@@ -199,10 +249,22 @@ export async function generateAssistDraft(
         }
       })();
 
+  const clippedNotices: string[] = [];
+  if (selectedClip.clipped) {
+    clippedNotices.push(`左侧选中文本超过 ${MAX_SELECTED_CHARS} 字，已自动截取前段提交`);
+  }
+  if (instructionClip.clipped || clauseClip.clipped) {
+    clippedNotices.push('写作要求较长，已自动精简以防超出上下文窗口');
+  }
+  if (promptRefs.clipped) {
+    clippedNotices.push('知识库参考片段较长，已按预算截取关键内容');
+  }
+
   const suggestion = sanitizeModelText(text).trim();
   return {
     suggestion: suggestion || '我方完全响应上述要求，详见 [待人工补充：具体说明]。',
     references,
     usedModel: true,
+    ...(clippedNotices.length > 0 ? { notice: `${clippedNotices.join('；')}。` } : {}),
   };
 }

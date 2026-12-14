@@ -3,12 +3,14 @@ import test from 'node:test';
 import JSZip from 'jszip';
 import { generateAssistDraft, searchKnowledgeBase } from '../../tender/assist';
 import type { TenderEnv } from '../../tender/env';
+import { estimateTokens, sliceTenderMarkdown } from '../../tender/step2-slice';
 import {
   EMPTY_FORMAT_SPEC,
   EMPTY_SCORING_MATRIX,
   type TenderSpecJson,
 } from '../../tender/types';
 import {
+  buildAiReviewExcerpt,
   extractTechTokens,
   parseChineseAmount,
   parseDocxStructure,
@@ -656,4 +658,103 @@ test('validateResponseDocx verifies deviation table page numbers with tech token
   assert.equal(r3?.status, 'error');
   assert.deepEqual(r3?.actualPages, [6]);
   assert.ok(r3?.reason.includes('页码不符'));
+});
+
+test('context-window guards: sliceTenderMarkdown splits giant tables with headers, assist clips huge inputs, AI review excerpt covers back of long docs', async () => {
+  // 1. 超大无空行 Markdown 表格按单换行切分，每块不超过 maxTokens 且续块保留表头
+  const tableRows = [
+    '| 序号 | 设备名称 | 核心技术参数要求 |',
+    '| --- | --- | --- |',
+    ...Array.from({ length: 120 }, (_, i) => `| ${i + 1} | 智能算力节点-${i + 1} | 支持双路冗余电源与 10Gbps 光口，符合 GB/T 22239 三级等保标准要求。 |`),
+  ];
+  const hugeMd = `# 第三章 技术参数要求\n\n${tableRows.join('\n')}`;
+  const chunks = sliceTenderMarkdown(hugeMd, [], 600);
+  const tableChunks = chunks.filter((chunk) => chunk.text.includes('智能算力节点'));
+  assert.ok(tableChunks.length >= 3, `expected >= 3 table chunks, got ${tableChunks.length}`);
+  for (const chunk of tableChunks) {
+    assert.ok(estimateTokens(chunk.text) <= 650, `chunk exceeded budget: ${estimateTokens(chunk.text)}`);
+    assert.ok(chunk.text.includes('| 序号 | 设备名称 | 核心技术参数要求 |'), 'continuation chunk should keep table header');
+  }
+
+  // 无任何换行符的超长单行 HTML 表格也能安全硬切
+  const singleLineHtml = `<table>${Array.from({ length: 100 }, (_, i) => `<tr><td>参数项${i + 1}</td><td>必须满足全冗余架构和高可用指标要求。</td></tr>`).join('')}</table>`;
+  const htmlChunks = sliceTenderMarkdown(`# 第四章 附件参数\n\n${singleLineHtml}`, [], 500);
+  assert.ok(htmlChunks.length >= 3);
+  for (const chunk of htmlChunks) {
+    assert.ok(estimateTokens(chunk.text) <= 550, `html chunk exceeded budget: ${estimateTokens(chunk.text)}`);
+  }
+
+  // 2. AI 局部起草对超长选中文本与多条超长引用进行预算裁剪，不溢出上下文
+  const env = {
+    summaryModel: { provider: 'deepseek', baseURL: 'http://mock', apiKey: 'k', model: 'm' },
+    ragflow: { baseUrl: 'http://ragflow.local', apiKey: 'test-key', cacheTtlMs: 0, timeoutMs: 2_000, topK: 5, minScore: 0.45 },
+  } as TenderEnv;
+  const ragflow = {
+    async listDatasets() {
+      return [{ id: 'ds1', name: '技术方案库', domains: ['company' as const] }];
+    },
+    async retrieve() {
+      return Array.from({ length: 5 }, (_, i) => ({
+        datasetId: 'ds1',
+        datasetName: '技术方案库',
+        chunkId: `c${i}`,
+        score: 0.9,
+        quote: `参考方案${i + 1}：${'详尽技术参数与实施细节说明。'.repeat(250)}`,
+      }));
+    },
+  };
+  let capturedPrompt = '';
+  const assistOut = await generateAssistDraft(
+    {
+      instruction: '请润色以下选中段落',
+      selectedText: '这是非常长的误全选整篇应答书正文内容。'.repeat(1_000),
+      useKnowledge: true,
+    },
+    {
+      env,
+      ragflow,
+      complete: async (prompt) => {
+        capturedPrompt = prompt;
+        return '润色后的精简正文。';
+      },
+    },
+  );
+  assert.ok(capturedPrompt.length < 11_000, `prompt too long: ${capturedPrompt.length}`);
+  assert.ok(assistOut.notice?.includes('自动截取'));
+
+  // 3. 校验 AI 语义复核：超长文档后半段（超过 20000 字之后）的评分响应仍能精准抽入摘录且总长受控
+  const fillerParagraphs = Array.from({ length: 200 }, (_, i) => ({
+    index: i,
+    text: `第 ${i + 1} 段常规项目背景与通用商务说明内容，用于模拟超长标书前半部分。`.repeat(3),
+    isHeading: false,
+  }));
+  const backTargetPara = {
+    index: 200,
+    text: '第 18 章 信息安全等保与灾备演练：本系统已通过 GB/T 22239 三级等保测评，每季度开展双活切换演练。',
+    isHeading: false,
+  };
+  const excerpt = buildAiReviewExcerpt(
+    {
+      paragraphs: [...fillerParagraphs, backTargetPara],
+      tables: [],
+      headerFooterTexts: [],
+      fullText: [...fillerParagraphs, backTargetPara].map((p) => p.text).join('\n'),
+    },
+    [
+      {
+        itemId: 'S-BACK',
+        item: '等保测评与灾备演练方案',
+        dimension: 'technical',
+        maxScore: 10,
+        criteria: '须提供 GB/T 22239 三级等保与双活切换演练说明',
+        status: 'error',
+        inScoringTable: false,
+        scoringTablePageOk: false,
+        detail: '疑似遗漏',
+      },
+    ],
+    4_000,
+  );
+  assert.ok(excerpt.length <= 4_000);
+  assert.ok(excerpt.includes('GB/T 22239 三级等保测评'));
 });
