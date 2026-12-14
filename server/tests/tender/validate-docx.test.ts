@@ -230,11 +230,16 @@ test('searchKnowledgeBase and generateAssistDraft return references and usable s
     ragflow: { baseUrl: 'http://ragflow.local', apiKey: 'test-key', cacheTtlMs: 0, timeoutMs: 2_000, topK: 5, minScore: 0.45 },
   } as TenderEnv;
 
+  const queriedIds: string[][] = [];
   const ragflow = {
     async listDatasets() {
-      return [{ id: 'ds1', name: '企业业绩库', domains: ['contracts' as const] }];
+      return [
+        { id: 'ds1', name: '企业业绩库', domains: ['contracts' as const] },
+        { id: 'ds-temp', name: 'TemporaryKB', domains: ['general' as const] },
+      ];
     },
-    async retrieve() {
+    async retrieve(_query: string, datasetIds: string[]) {
+      queriedIds.push(datasetIds);
       return [
         {
           datasetId: 'ds1',
@@ -249,6 +254,8 @@ test('searchKnowledgeBase and generateAssistDraft return references and usable s
 
   const searched = await searchKnowledgeBase({ query: '高校算力业绩' }, { env, ragflow });
   assert.equal(searched.configured, true);
+  assert.deepEqual(searched.datasets.map((d) => d.name), ['企业业绩库']);
+  assert.deepEqual(queriedIds[0], ['ds1']);
   assert.equal(searched.hits.length, 1);
   assert.equal(searched.hits[0]?.datasetName, '企业业绩库');
 

@@ -112,6 +112,27 @@ function datasetList(payload: unknown): Record<string, unknown>[] {
   });
 }
 
+function isValidImageBuffer(bytes: Buffer): boolean {
+  if (bytes.length < 8) {
+    return false;
+  }
+  const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isGif = bytes.subarray(0, 4).toString('ascii') === 'GIF8';
+  const isWebp = bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP';
+  const isBmp = bytes[0] === 0x42 && bytes[1] === 0x4d;
+  return isPng || isJpeg || isGif || isWebp || isBmp;
+}
+
+const EXCLUDED_DATASET_NAMES = new Set(['temporarykb']);
+
+/** 排除不参与企业知识库搜索的临时库（如 TemporaryKB）；库里没有时无副作用。 */
+export function isExcludedDatasetName(name: string): boolean {
+  return EXCLUDED_DATASET_NAMES.has(name.trim().toLowerCase());
+}
+
 export class RagflowClient {
   private cache: { at: number; datasets: DiscoveredDataset[] } | null = null;
 
@@ -135,7 +156,7 @@ export class RagflowClient {
     const datasets = datasetList(payload).flatMap((item) => {
       const id = typeof item.id === 'string' ? item.id : '';
       const name = typeof item.name === 'string' ? item.name : '';
-      if (id === '' || name === '') {
+      if (id === '' || name === '' || isExcludedDatasetName(name)) {
         return [];
       }
       const description = typeof item.description === 'string' ? item.description : '';
@@ -255,7 +276,7 @@ export class RagflowClient {
         return [];
       }
       const raw = typeof record.content === 'string'
-        ? record.content.replace(/\s+/g, ' ').trim()
+        ? record.content.replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
         : '';
       const datasetId = typeof record.dataset_id === 'string' ? record.dataset_id : datasetIds[0] ?? '';
       const imageId = typeof record.image_id === 'string'
@@ -279,13 +300,14 @@ export class RagflowClient {
         return [];
       }
       const score = typeof record.similarity === 'number' ? record.similarity : 0;
+      const isTableLike = /<table\b/i.test(raw) || /\|[^|\n]+\|/.test(raw);
       return [
         {
           datasetId,
           datasetName: '',
           chunkId: typeof record.id === 'string' ? record.id : '',
           score,
-          quote: raw.slice(0, 600),
+          quote: raw.slice(0, isTableLike ? 4000 : 1000),
           imageId,
           documentId,
           documentName,
@@ -374,9 +396,11 @@ export class RagflowClient {
   }
 
   async fetchImage(imageId: string, timeoutMs = this.options.timeoutMs): Promise<Buffer> {
+    const encoded = encodeURIComponent(imageId);
     const paths = [
-      `/v1/document/image/${encodeURIComponent(imageId)}`,
-      `/api/v1/document/image/${encodeURIComponent(imageId)}`,
+      `/api/v1/documents/images/${encoded}`,
+      `/api/v1/document/image/${encoded}`,
+      `/v1/document/image/${encoded}`,
     ];
     let lastStatus = 0;
     for (const path of paths) {
@@ -388,10 +412,16 @@ export class RagflowClient {
         lastStatus = response.status;
         continue;
       }
+      const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('application/json') || contentType.includes('text/plain')) {
+        lastStatus = 404;
+        continue;
+      }
       const bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.length > 0) {
+      if (isValidImageBuffer(bytes)) {
         return bytes;
       }
+      lastStatus = 415;
     }
     throw new Error(`RAGFlow 图片不存在（HTTP ${lastStatus || 404}）`);
   }

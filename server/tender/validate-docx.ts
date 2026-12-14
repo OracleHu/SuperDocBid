@@ -920,13 +920,17 @@ function runTextChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): TextVali
     });
   } else {
     uniquePlaceholders.slice(0, 20).forEach((hit, index) => {
+      const cleanContext = hit.context.replace(/^页眉\/页脚：/, '').trim();
+      const contextLocate = cleanContext.length >= 4 && !cleanContext.startsWith('表格「')
+        ? cleanContext.slice(0, 28)
+        : hit.token;
       items.push({
         id: `TEXT-PLACEHOLDER-${index + 1}`,
         kind: 'placeholder',
         title: `残留未填项：${hit.token}`,
         status: 'error',
         detail: `位置：${hit.context}`,
-        locateHint: hit.token,
+        locateHint: contextLocate,
       });
     });
   }
@@ -943,7 +947,7 @@ function runTextChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): TextVali
       detail: hit
         ? '应答书中已正确包含招标项目名称。'
         : '应答书全文未精确匹配到该招标项目名称，请确认封面与函件是否已更新为本标名称。',
-      locateHint: projectName.slice(0, 16),
+      locateHint: hit ? projectName.slice(0, 16) : undefined,
     });
   }
 
@@ -974,7 +978,7 @@ function runTextChecks(doc: ParsedDocxStructure, spec: TenderSpecJson): TextVali
         detail: hit
           ? '应答书中已正确包含本项目的招标编号。'
           : '应答书全文未找到该招标编号，请核对封面、投标函与页眉。',
-        locateHint: tenderNo,
+        locateHint: hit ? tenderNo : undefined,
       });
     }
   }

@@ -7,7 +7,13 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { Agent } from '@mastra/core/agent';
 import { sanitizeModelText } from '../../shared/model-messages';
 import type { TenderEnv } from './env';
-import type { DiscoveredDataset, RagflowClient, RagflowDocumentItem, RagflowHit } from './ragflow';
+import {
+  isExcludedDatasetName,
+  type DiscoveredDataset,
+  type RagflowClient,
+  type RagflowDocumentItem,
+  type RagflowHit,
+} from './ragflow';
 import type { TenderSpecJson } from './types';
 
 export interface KnowledgeSearchResult {
@@ -34,13 +40,14 @@ export async function searchKnowledgeBase(
       message: '未配置 RAGFlow（请在 .env 设置 RAGFLOW_BASE_URL 与 RAGFLOW_API_KEY）。',
     };
   }
-  const datasets = await deps.ragflow.listDatasets();
+  const datasets = (await deps.ragflow.listDatasets()).filter((item) => !isExcludedDatasetName(item.name));
   const query = input.query.trim();
   if (query === '') {
     return { configured: true, datasets, documents: [], hits: [] };
   }
+  const allowedIds = new Set(datasets.map((item) => item.id));
   const targetIds = input.datasetIds && input.datasetIds.length > 0
-    ? input.datasetIds
+    ? input.datasetIds.filter((id) => allowedIds.has(id))
     : datasets.map((item) => item.id);
   if (targetIds.length === 0) {
     return { configured: true, datasets, documents: [], hits: [], message: '知识库中暂无可用数据集。' };

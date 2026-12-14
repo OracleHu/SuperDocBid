@@ -1332,12 +1332,14 @@ button {
 }
 
 .wb-link {
+  flex-shrink: 0;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   text-decoration: none;
 }
@@ -1425,12 +1427,14 @@ button {
 
 .wb-pill {
   display: inline-block;
+  flex-shrink: 0;
   padding: 1px 6px;
   margin-right: 4px;
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 700;
   line-height: 1.5;
+  white-space: nowrap;
 }
 
 .wb-pill.is-pass {
@@ -1593,6 +1597,10 @@ button {
 
 .wb-check-item {
   padding: 10px;
+}
+
+.wb-check-item .wb-card-head {
+  align-items: flex-start;
 }
 
 .wb-check-title {
@@ -1943,4 +1951,68 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.wb-kb-content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.wb-kb-table-wrap {
+  width: 100%;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.wb-kb-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.wb-kb-table th,
+.wb-kb-table td {
+  padding: 5px 7px;
+  border: 1px solid #e4e9f2;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+
+.wb-kb-table th {
+  background: #f3f6fc;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wb-kb-table tr:nth-child(even) td {
+  background: #fafbfd;
+}
+
+.wb-save-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wb-save-pill.is-dirty {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.wb-save-pill.is-saved {
+  background: var(--success-soft);
+  color: var(--success);
 }

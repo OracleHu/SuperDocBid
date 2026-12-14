@@ -37,6 +37,7 @@ import {
   type ValidationProgressEvent,
 } from '../api/tender';
 import { toErrorMessage } from '../lib/errors';
+import { formatKnowledgePlainText, parseKnowledgeContent } from '../lib/kb-content';
 import {
   captureEditorSelection,
   copyImageToClipboard,
@@ -61,6 +62,7 @@ const emit = defineEmits<{
   'open-document': [payload: { id: string; title: string; file: File; viewOnly: boolean; activate?: boolean }];
   'reset-documents': [payload: { id: string; title: string; file: File; viewOnly: boolean }];
   'close-document': [id: string];
+  'update-document-file': [payload: { id: string; file: File }];
 }>();
 
 /** 只存在当前浏览器里。别的浏览器、别的电脑不会读到这份编号。 */
@@ -86,6 +88,8 @@ const uploadingTender = ref(false);
 const parsingTender = ref(false);
 const uploadingTemplate = ref(false);
 const savingTemplate = ref(false);
+const hasUnsavedChanges = ref(false);
+const autoSaveStatusText = ref<string | null>(null);
 const toastMessage = ref<string | null>(null);
 const errorMessage = ref<string | null>(null);
 
@@ -137,9 +141,13 @@ type SpecEditorState =
 
 const specEditor = ref<SpecEditorState | null>(null);
 
+const AUTO_SAVE_DELAY_MS = 5_000;
 let pollToken = 0;
 let pollTimer: number | undefined;
 let toastTimer: number | undefined;
+let autoSaveTimer: number | undefined;
+let armDirtyTimer: number | undefined;
+let dirtyArmed = false;
 let assistAbort: AbortController | null = null;
 let validateAbort: AbortController | null = null;
 
@@ -280,6 +288,57 @@ function triggerTemplatePicker(): void {
   templateFileInput.value?.click();
 }
 
+/** 切换到新招标书时，彻底清空旧项目的界面状态、知识库搜索结果、AI 草稿、校验报告与进行中的请求。 */
+function resetWorkbenchState(): void {
+  stopPolling();
+  assistAbort?.abort();
+  assistAbort = null;
+  validateAbort?.abort();
+  validateAbort = null;
+
+  latestStatus.value = null;
+  liveProgress.value = null;
+  parsingTender.value = false;
+  errorMessage.value = null;
+
+  // 招标信息编辑与筛选态
+  clauseFilter.value = 'all';
+  editingMeta.value = false;
+  metaDraft.value = { projectName: '', tenderNo: '', bidDeadline: '' };
+  specEditor.value = null;
+  expandedQuotes.value = {};
+
+  // 知识库检索与 AI 局部起草态（保留可用数据集列表，清空检索词、筛选与结果）
+  kbQuery.value = '';
+  kbSelectedDatasetIds.value = [];
+  kbImagesOnly.value = false;
+  kbDocuments.value = [];
+  kbHits.value = [];
+  kbMessage.value = null;
+  kbLoading.value = false;
+  imageBusyId.value = null;
+
+  assistInstruction.value = '';
+  assistLoading.value = false;
+  assistResult.value = null;
+  assistDraftText.value = '';
+  capturedSelection.value = null;
+
+  // 文档校验态
+  validating.value = false;
+  validateProgress.value = null;
+  validationReport.value = null;
+  expandedPageTables.value = {};
+  validationTab.value = 'text';
+
+  // 自动保存态
+  window.clearTimeout(autoSaveTimer);
+  window.clearTimeout(armDirtyTimer);
+  dirtyArmed = false;
+  hasUnsavedChanges.value = false;
+  autoSaveStatusText.value = null;
+}
+
 async function handleTenderFileChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
@@ -293,11 +352,10 @@ async function handleTenderFileChange(event: Event): Promise<void> {
   }
   uploadingTender.value = true;
   errorMessage.value = null;
-  validationReport.value = null;
-  stopPolling();
   try {
-    uploadedTenderName.value = file.name;
     const uploaded = await uploadTender(file);
+    resetWorkbenchState();
+    uploadedTenderName.value = file.name;
     emit('reset-documents', {
       id: 'tender-source',
       title: `招标书 · ${file.name}`,
@@ -305,7 +363,7 @@ async function handleTenderFileChange(event: Event): Promise<void> {
       viewOnly: true,
     });
     activeTab.value = 'tender';
-    showToast(`已上传招标书「${file.name}」，正在提取基础信息与要求点…`);
+    showToast(`已上传新招标书「${file.name}」，工作区已重置，正在提取基础信息与要求点…`);
     rememberBrowserTender(uploaded.tenderId, file.name);
     watchTender(uploaded.tenderId);
   } catch (error) {
@@ -352,7 +410,7 @@ async function reExtractTender(): Promise<void> {
   }
 }
 
-async function openTenderSource(): Promise<void> {
+async function openTenderSource(options: { silent?: boolean } = {}): Promise<void> {
   const current = tenderId.value;
   if (!current) {
     return;
@@ -368,7 +426,9 @@ async function openTenderSource(): Promise<void> {
       activate: true,
     });
   } catch (error) {
-    showError(toErrorMessage(error));
+    if (!options.silent) {
+      showError(toErrorMessage(error));
+    }
   }
 }
 
@@ -692,7 +752,17 @@ async function handleTemplateFileChange(event: Event): Promise<void> {
   }
 }
 
-async function openUploadedTemplate(tpl: UploadedTemplateRecord): Promise<void> {
+function formatClockTime(date = new Date()): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+async function openUploadedTemplate(
+  tpl: UploadedTemplateRecord,
+  options: { silent?: boolean } = {},
+): Promise<void> {
   const current = tenderId.value;
   if (!current) {
     return;
@@ -706,12 +776,16 @@ async function openUploadedTemplate(tpl: UploadedTemplateRecord): Promise<void> 
       viewOnly: false,
       activate: true,
     });
+    hasUnsavedChanges.value = false;
+    autoSaveStatusText.value = null;
   } catch (error) {
-    showError(toErrorMessage(error));
+    if (!options.silent) {
+      showError(toErrorMessage(error));
+    }
   }
 }
 
-async function saveCurrentTemplate(): Promise<void> {
+async function saveCurrentTemplate(options: { silent?: boolean } = {}): Promise<void> {
   const current = tenderId.value;
   const tplId = activeTemplateId.value;
   if (!current || !tplId || !props.editor || savingTemplate.value) {
@@ -721,11 +795,19 @@ async function saveCurrentTemplate(): Promise<void> {
   if (!tpl) {
     return;
   }
+  window.clearTimeout(autoSaveTimer);
   savingTemplate.value = true;
+  if (options.silent) {
+    autoSaveStatusText.value = '正在自动保存…';
+  }
   errorMessage.value = null;
   try {
     const blob = await exportLiveDocx(props.editor);
     const updated = await saveBidTemplateDocx(current, tplId, blob, tpl.filename);
+    emit('update-document-file', {
+      id: `tpl:${tplId}`,
+      file: docxFile(blob, tpl.filename),
+    });
     if (latestStatus.value) {
       latestStatus.value = {
         ...latestStatus.value,
@@ -736,9 +818,18 @@ async function saveCurrentTemplate(): Promise<void> {
         ),
       };
     }
-    showToast(`已保存「${tpl.name}」（${formatBytes(updated.size)}）。`);
+    hasUnsavedChanges.value = false;
+    const nowText = formatClockTime();
+    autoSaveStatusText.value = options.silent ? `已自动保存 ${nowText}` : `已保存 ${nowText}`;
+    if (!options.silent) {
+      showToast(`已保存「${tpl.name}」（${formatBytes(updated.size)}）。`);
+    }
   } catch (error) {
-    showError(`保存失败：${toErrorMessage(error)}`);
+    if (options.silent) {
+      autoSaveStatusText.value = '自动保存失败，请点击手动保存';
+    } else {
+      showError(`保存失败：${toErrorMessage(error)}`);
+    }
   } finally {
     savingTemplate.value = false;
   }
@@ -1114,23 +1205,52 @@ function dimensionLabel(dim?: string): string {
   return '其他';
 }
 
+type BrowserTenderState = {
+  tenderId: string;
+  filename: string;
+  activeDocId?: string;
+  activeTab?: WorkbenchTab;
+};
+
+const VALID_WORKBENCH_TABS: readonly WorkbenchTab[] = ['tender', 'templates', 'assist', 'validate'];
+
 function rememberBrowserTender(nextTenderId: string, filename: string): void {
-  localStorage.setItem(BROWSER_TENDER_KEY, JSON.stringify({ tenderId: nextTenderId, filename }));
+  const payload: BrowserTenderState = {
+    tenderId: nextTenderId,
+    filename,
+    activeDocId: 'tender-source',
+    activeTab: 'tender',
+  };
+  localStorage.setItem(BROWSER_TENDER_KEY, JSON.stringify(payload));
 }
 
-function readBrowserTender(): { tenderId: string; filename: string } | null {
+function patchBrowserTender(patch: Partial<BrowserTenderState>): void {
+  const existing = readBrowserTender();
+  if (!existing) {
+    return;
+  }
+  localStorage.setItem(BROWSER_TENDER_KEY, JSON.stringify({ ...existing, ...patch }));
+}
+
+function readBrowserTender(): BrowserTenderState | null {
   try {
     const raw = localStorage.getItem(BROWSER_TENDER_KEY);
     if (!raw) {
       return null;
     }
-    const parsed = JSON.parse(raw) as { tenderId?: unknown; filename?: unknown };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (typeof parsed.tenderId !== 'string' || parsed.tenderId.trim() === '') {
       return null;
     }
+    const savedTab = typeof parsed.activeTab === 'string'
+      && (VALID_WORKBENCH_TABS as readonly string[]).includes(parsed.activeTab)
+      ? (parsed.activeTab as WorkbenchTab)
+      : undefined;
     return {
       tenderId: parsed.tenderId,
       filename: typeof parsed.filename === 'string' ? parsed.filename : '',
+      activeDocId: typeof parsed.activeDocId === 'string' ? parsed.activeDocId : undefined,
+      activeTab: savedTab,
     };
   } catch {
     return null;
@@ -1139,6 +1259,68 @@ function readBrowserTender(): { tenderId: string; filename: string } | null {
 
 function forgetBrowserTender(): void {
   localStorage.removeItem(BROWSER_TENDER_KEY);
+}
+
+function armDirtyTracking(): void {
+  window.clearTimeout(armDirtyTimer);
+  window.clearTimeout(autoSaveTimer);
+  dirtyArmed = false;
+  if (!props.editor || !activeTemplateId.value || props.activeDocumentViewOnly) {
+    return;
+  }
+  // 跳过编辑器刚挂载/加载文档时的初始化 update 事件，避免刚打开就误标为未保存
+  armDirtyTimer = window.setTimeout(() => {
+    dirtyArmed = true;
+  }, 600);
+}
+
+function scheduleAutoSave(): void {
+  if (!dirtyArmed || !activeTemplateId.value || !props.editor || props.activeDocumentViewOnly) {
+    return;
+  }
+  hasUnsavedChanges.value = true;
+  if (!savingTemplate.value) {
+    autoSaveStatusText.value = '有未保存修改 · 即将自动保存';
+  }
+  window.clearTimeout(autoSaveTimer);
+  autoSaveTimer = window.setTimeout(() => {
+    if (hasUnsavedChanges.value && activeTemplateId.value && props.editor && !props.activeDocumentViewOnly) {
+      void saveCurrentTemplate({ silent: true });
+    }
+  }, AUTO_SAVE_DELAY_MS);
+}
+
+function handleBeforeUnload(event: BeforeUnloadEvent): void {
+  if (hasUnsavedChanges.value || savingTemplate.value) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+}
+
+function handleVisibilityChange(): void {
+  if (
+    document.visibilityState === 'hidden'
+    && hasUnsavedChanges.value
+    && !savingTemplate.value
+    && activeTemplateId.value
+    && props.editor
+    && !props.activeDocumentViewOnly
+  ) {
+    void saveCurrentTemplate({ silent: true });
+  }
+}
+
+function handleKeyDown(event: KeyboardEvent): void {
+  if (
+    (event.ctrlKey || event.metaKey)
+    && event.key.toLowerCase() === 's'
+    && activeTemplateId.value
+    && props.editor
+    && !props.activeDocumentViewOnly
+  ) {
+    event.preventDefault();
+    void saveCurrentTemplate({ silent: false });
+  }
 }
 
 async function resumeBrowserTender(): Promise<void> {
@@ -1151,6 +1333,9 @@ async function resumeBrowserTender(): Promise<void> {
   }
   uploadedTenderName.value = saved.filename || null;
   tenderId.value = saved.tenderId;
+  if (saved.activeTab) {
+    activeTab.value = saved.activeTab;
+  }
   try {
     const status = await getTenderParseStatus(saved.tenderId);
     latestStatus.value = status;
@@ -1165,6 +1350,30 @@ async function resumeBrowserTender(): Promise<void> {
     ) {
       watchTender(saved.tenderId);
     }
+
+    // 自动把上次正在编辑的应答书（或招标书原件）恢复到左侧编辑器
+    const savedTemplates = status.templates ?? [];
+    let targetTemplate: UploadedTemplateRecord | undefined;
+    if (saved.activeDocId?.startsWith('tpl:')) {
+      const targetId = saved.activeDocId.slice('tpl:'.length);
+      targetTemplate = savedTemplates.find((item) => item.templateId === targetId);
+    }
+    if (targetTemplate) {
+      await openUploadedTemplate(targetTemplate, { silent: true });
+      showToast(`已自动恢复上次编辑的应答书「${targetTemplate.name}」。`);
+    } else if (saved.activeDocId === 'tender-source') {
+      await openTenderSource({ silent: true });
+    } else if (savedTemplates.length > 0) {
+      const mostRecent = [...savedTemplates].sort((a, b) =>
+        (b.updatedAt || b.uploadedAt).localeCompare(a.updatedAt || a.uploadedAt),
+      )[0];
+      if (mostRecent) {
+        await openUploadedTemplate(mostRecent, { silent: true });
+        showToast(`已自动恢复应答书「${mostRecent.name}」。`);
+      }
+    } else {
+      await openTenderSource({ silent: true });
+    }
   } catch (error) {
     const message = toErrorMessage(error);
     if (message.includes('不存在') || message.includes('404')) {
@@ -1177,26 +1386,51 @@ async function resumeBrowserTender(): Promise<void> {
   }
 }
 
-watch(() => props.activeDocumentId, () => {
+watch(() => props.activeDocumentId, (nextDocId) => {
   capturedSelection.value = null;
+  hasUnsavedChanges.value = false;
+  autoSaveStatusText.value = null;
+  armDirtyTracking();
+  if (tenderId.value && (nextDocId === 'tender-source' || nextDocId.startsWith('tpl:'))) {
+    patchBrowserTender({ activeDocId: nextDocId });
+  }
+});
+
+watch(() => props.editor, () => {
+  armDirtyTracking();
+});
+
+watch(activeTab, (nextTab) => {
+  if (tenderId.value) {
+    patchBrowserTender({ activeTab: nextTab });
+  }
 });
 
 watch(() => props.editorRevision, () => {
   void syncCapturedSelection();
+  scheduleAutoSave();
 });
 
 onMounted(() => {
   document.addEventListener('selectionchange', handleDocumentSelectionChange);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('beforeunload', handleBeforeUnload);
+  window.addEventListener('keydown', handleKeyDown);
   void resumeBrowserTender();
   void runKnowledgeSearch('');
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener('selectionchange', handleDocumentSelectionChange);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
+  window.removeEventListener('beforeunload', handleBeforeUnload);
+  window.removeEventListener('keydown', handleKeyDown);
   assistAbort?.abort();
   validateAbort?.abort();
   stopPolling();
   window.clearTimeout(toastTimer);
+  window.clearTimeout(autoSaveTimer);
+  window.clearTimeout(armDirtyTimer);
 });
 </script>
 
@@ -1247,11 +1481,25 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 当前招标书状态与提示 -->
-    <div v-if="uploadedTenderName || toastMessage || errorMessage" class="chat-upload-bar">
+    <div v-if="uploadedTenderName || toastMessage || errorMessage || autoSaveStatusText" class="chat-upload-bar">
       <span v-if="uploadedTenderName" class="document-chip" :title="uploadedTenderName">
         📄 {{ uploadedTenderName }}
       </span>
       <span v-if="parseStatusLabel" class="upload-status">{{ parseStatusLabel }}</span>
+      <span
+        v-if="activeTemplateId && autoSaveStatusText"
+        :class="['wb-save-pill', hasUnsavedChanges ? 'is-dirty' : 'is-saved']"
+      >
+        {{ autoSaveStatusText }}
+        <button
+          v-if="hasUnsavedChanges && !savingTemplate"
+          type="button"
+          class="wb-link"
+          @click="saveCurrentTemplate()"
+        >
+          立即保存
+        </button>
+      </span>
       <span v-if="toastMessage" class="wb-toast">{{ toastMessage }}</span>
       <span v-if="errorMessage" class="upload-error">{{ errorMessage }}</span>
     </div>
@@ -1336,7 +1584,7 @@ onBeforeUnmount(() => {
           <header class="wb-card-head">
             <strong>项目基础信息</strong>
             <div class="wb-inline-actions">
-              <button type="button" class="wb-link" @click="openTenderSource">查看原件</button>
+              <button type="button" class="wb-link" @click="openTenderSource()">查看原件</button>
               <button v-if="!editingMeta" type="button" class="wb-link" @click="beginEditMeta">修正</button>
               <button type="button" class="wb-link" :disabled="parsingTender" @click="reExtractTender">重新提取</button>
             </div>
@@ -1721,7 +1969,7 @@ onBeforeUnmount(() => {
             type="button"
             class="btn"
             :disabled="savingTemplate"
-            @click="saveCurrentTemplate"
+            @click="saveCurrentTemplate()"
           >
             {{ savingTemplate ? '保存中…' : '保存当前编辑' }}
           </button>
@@ -1755,7 +2003,7 @@ onBeforeUnmount(() => {
             type="button"
             class="wb-link"
             :disabled="savingTemplate"
-            @click="saveCurrentTemplate"
+            @click="saveCurrentTemplate()"
           >
             保存修改
           </button>
@@ -1859,7 +2107,28 @@ onBeforeUnmount(() => {
                 （打开原文件）
               </a>
             </p>
-            <p v-if="hit.quote" class="wb-quote">{{ hit.quote }}</p>
+            <div v-if="hit.quote" class="wb-kb-content">
+              <template v-for="(block, bIdx) in parseKnowledgeContent(hit.quote)" :key="bIdx">
+                <div v-if="block.kind === 'table'" class="wb-kb-table-wrap">
+                  <table class="wb-kb-table">
+                    <tbody>
+                      <tr v-for="(row, rIdx) in block.rows" :key="rIdx">
+                        <component
+                          :is="cell.isHeader ? 'th' : 'td'"
+                          v-for="(cell, cIdx) in row"
+                          :key="cIdx"
+                          :colspan="cell.colspan > 1 ? cell.colspan : undefined"
+                          :rowspan="cell.rowspan > 1 ? cell.rowspan : undefined"
+                        >
+                          {{ cell.text }}
+                        </component>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-else class="wb-quote">{{ block.text }}</p>
+              </template>
+            </div>
             <div v-if="hit.imageId" class="wb-img-preview">
               <img :src="knowledgeImageUrl(hit.imageId)" alt="知识库证照图片" loading="lazy" />
               <div class="wb-item-actions">
@@ -1883,8 +2152,8 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-if="hit.quote" class="wb-item-actions">
-              <button type="button" class="wb-link" @click="insertIntoEditor(hit.quote)">插入文本到光标处</button>
-              <button type="button" class="wb-link" @click="copyText(hit.quote)">复制文本</button>
+              <button type="button" class="wb-link" @click="insertIntoEditor(formatKnowledgePlainText(hit.quote))">插入文本到光标处</button>
+              <button type="button" class="wb-link" @click="copyText(formatKnowledgePlainText(hit.quote))">复制文本</button>
             </div>
           </li>
         </ul>
@@ -1960,7 +2229,28 @@ onBeforeUnmount(() => {
                   <span class="wb-pill is-info">{{ refItem.datasetName }}</span>
                   <span class="wb-subtext">相关度 {{ Math.round(refItem.score * 100) }}%</span>
                 </div>
-                <p class="wb-source-quote">「{{ refItem.quote }}」</p>
+                <div class="wb-kb-content">
+                  <template v-for="(block, bIdx) in parseKnowledgeContent(refItem.quote)" :key="bIdx">
+                    <div v-if="block.kind === 'table'" class="wb-kb-table-wrap">
+                      <table class="wb-kb-table">
+                        <tbody>
+                          <tr v-for="(row, rowIdx) in block.rows" :key="rowIdx">
+                            <component
+                              :is="cell.isHeader ? 'th' : 'td'"
+                              v-for="(cell, cIdx) in row"
+                              :key="cIdx"
+                              :colspan="cell.colspan > 1 ? cell.colspan : undefined"
+                              :rowspan="cell.rowspan > 1 ? cell.rowspan : undefined"
+                            >
+                              {{ cell.text }}
+                            </component>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <p v-else class="wb-source-quote">「{{ block.text }}」</p>
+                  </template>
+                </div>
               </li>
             </ul>
           </div>

@@ -386,7 +386,9 @@ export function createTenderRouter(): Router {
       const bytes = await runtime.ragflow.fetchImage(imageId);
       const isPng = bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50;
       const isWebp = bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF';
-      response.setHeader('Content-Type', isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg');
+      const isGif = bytes.length >= 4 && bytes.subarray(0, 4).toString('ascii') === 'GIF8';
+      response.setHeader('Content-Type', isPng ? 'image/png' : isWebp ? 'image/webp' : isGif ? 'image/gif' : 'image/jpeg');
+      response.setHeader('Cache-Control', 'private, max-age=300');
       response.send(bytes);
     } catch (error) {
       sendError(response, error);
@@ -423,7 +425,7 @@ export function createTenderRouter(): Router {
 
   router.post('/assist/draft', async (request, response) => {
     const controller = new AbortController();
-    request.on('close', () => {
+    response.on('close', () => {
       if (!response.writableEnded) {
         controller.abort();
       }
@@ -1600,7 +1602,7 @@ export function createTenderRouter(): Router {
 
   router.post('/:tenderId/assist/draft', async (request, response) => {
     const controller = new AbortController();
-    request.on('close', () => {
+    response.on('close', () => {
       if (!response.writableEnded) {
         controller.abort();
       }
@@ -1641,7 +1643,7 @@ export function createTenderRouter(): Router {
   /** 三维文档校验：对当前编辑器导出的实时 .docx 执行文字、评分点、表格项及评分索引表真实页码校验。 */
   router.post('/:tenderId/validate', upload.single('file'), async (request, response) => {
     const controller = new AbortController();
-    request.on('close', () => {
+    response.on('close', () => {
       if (!response.writableEnded) {
         controller.abort();
       }

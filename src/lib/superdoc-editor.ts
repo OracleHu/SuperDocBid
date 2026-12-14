@@ -251,7 +251,12 @@ export function buildLocateCandidates(rawInputs: Array<string | undefined | null
 
   const push = (value: string, bonus = 0) => {
     const clean = value.replace(/\s+/g, ' ').trim();
-    if (clean.length < 2 || /^[\d.\-—_|:/%分项第章节（）()]+$/.test(clean) || seen.has(clean)) {
+    const isUnderlinePlaceholder = /^_{4,}$/.test(clean);
+    if (
+      clean.length < 2
+      || (!isUnderlinePlaceholder && /^[\d.\-—_|:/%分项第章节（）()]+$/.test(clean))
+      || seen.has(clean)
+    ) {
       return;
     }
     seen.add(clean);

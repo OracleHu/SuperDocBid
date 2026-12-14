@@ -11,6 +11,7 @@ import type { DocumentMode, SuperDocInstance } from '@superdoc/vue';
 import EditorPane from './components/EditorPane.vue';
 import ChatPane from './components/ChatPane.vue';
 import { toErrorMessage } from './lib/errors';
+import { exportLiveDocx } from './lib/superdoc-editor';
 
 const MODES: Array<{ id: DocumentMode; label: string; hint: string }> = [
   { id: 'editing', label: '编辑', hint: '直接修改文档' },
@@ -77,10 +78,28 @@ function handleException(message: string): void {
   error.value = message;
 }
 
-function selectTab(id: string): void {
+async function snapshotActiveTabFile(): Promise<void> {
+  const currentTab = activeTab.value;
+  const instance = superdoc.value;
+  if (!currentTab || currentTab.viewOnly || !instance || !ready.value) {
+    return;
+  }
+  try {
+    const blob = await exportLiveDocx(instance);
+    const filename = currentTab.file?.name || `${currentTab.title.replace(/\.docx$/i, '') || DEFAULT_DOCUMENT_NAME}.docx`;
+    currentTab.file = new File([blob], filename, {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    });
+  } catch {
+    // 快照失败不阻塞切换标签
+  }
+}
+
+async function selectTab(id: string): Promise<void> {
   if (id === activeTabId.value) {
     return;
   }
+  await snapshotActiveTabFile();
   activeTabId.value = id;
   ready.value = false;
   superdoc.value = null;
@@ -88,10 +107,11 @@ function selectTab(id: string): void {
   notice.value = null;
 }
 
-function selectMode(mode: DocumentMode): void {
-  if (activeTab.value?.viewOnly) {
+async function selectMode(mode: DocumentMode): Promise<void> {
+  if (activeTab.value?.viewOnly || editableMode.value === mode) {
     return;
   }
+  await snapshotActiveTabFile();
   editableMode.value = mode;
 }
 
@@ -131,11 +151,21 @@ function createBlankDocument(): void {
 }
 
 function openEditorTab(tab: EditorTab, activate = true): void {
-  const index = tabs.value.findIndex((item) => item.id === tab.id);
-  if (index >= 0) {
-    tabs.value[index] = tab;
+  // 如果当前只有初始空白「未命名文档」标签且打开的是真实文档，直接替换掉，避免多一个空标签
+  if (
+    tab.file !== null
+    && tabs.value.length === 1
+    && tabs.value[0]?.id === 'draft'
+    && tabs.value[0]?.file === null
+  ) {
+    tabs.value = [tab];
   } else {
-    tabs.value.push(tab);
+    const index = tabs.value.findIndex((item) => item.id === tab.id);
+    if (index >= 0) {
+      tabs.value[index] = tab;
+    } else {
+      tabs.value.push(tab);
+    }
   }
   const showNow = activate || tab.id === activeTabId.value;
   if (!showNow) {
@@ -146,6 +176,13 @@ function openEditorTab(tab: EditorTab, activate = true): void {
   notice.value = null;
   superdoc.value = null;
   ready.value = false;
+}
+
+function updateDocumentFile(payload: { id: string; file: File }): void {
+  const target = tabs.value.find((item) => item.id === payload.id);
+  if (target) {
+    target.file = payload.file;
+  }
 }
 
 function resetDocuments(payload: EditorTab): void {
@@ -340,6 +377,7 @@ async function exportDocument(): Promise<void> {
           @reset-documents="resetDocuments"
           @open-document="openDocument"
           @close-document="closeDocument"
+          @update-document-file="updateDocumentFile"
         />
       </main>
     </div>
